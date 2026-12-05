@@ -8,4 +8,6 @@
 
 set -e
 
+# Refresh the index so this script also works when run on its own.
+apt-get update
 apt-get install -y curl
