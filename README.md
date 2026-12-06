@@ -8,6 +8,85 @@ zhentoOS's Docker image
 - `add-zgs-source/` — registers [ZGS](https://apt.zitzhen.cn), the ZIT General
   Software Source, as a default apt source.
 - `edit-os-release/`, `edit-etc-issue/` — replace the OS branding files.
+- `scripts/` — the release tooling: the repository gate, version resolution,
+  the image smoke test and the release manifest writer.
+- `tests/` — unit tests for those scripts (`sh tests/run.sh`).
+- `.github/workflows/` — CI, CIBuild and the release mirror.
+
+## Versioning
+
+`VERSION_ID` in [`edit-os-release/os-release`](edit-os-release/os-release) is the
+single source of truth: it is the version the image reports as `/etc/os-release`,
+and `scripts/version.sh` derives the release tag (`vX.Y.Z`) and every asset name
+from it. `PRETTY_NAME` must be `zhenTo <VERSION_ID>(docker)`.
+
+To release a new version, bump both lines and tag the commit:
+
+```bash
+# edit VERSION_ID="0.2.0" and PRETTY_NAME="zhenTo 0.2.0(docker)"
+git commit -am "chore: bump version to 0.2.0"
+git tag v0.2.0
+git push origin main --tags
+```
+
+A tag that disagrees with `VERSION_ID` fails the build, and CIBuild refuses to
+touch a release for a version that is already published — bump the version
+instead of re-releasing one.
+
+## CI gate
+
+`scripts/check.sh` is the gate, and CI runs exactly the same thing
+(`sh scripts/check.sh --strict`), so a local pass means a CI pass:
+
+| Check | Tool |
+|---|---|
+| shell syntax (interpreter read from the shebang) | `bash -n` / `sh -n` |
+| shell formatting | `shfmt -i 4 -ci` |
+| shell linting | `shellcheck --severity=warning` |
+| workflow linting, including embedded `run:` scripts | `actionlint` |
+| Dockerfile linting | `hadolint` (rules in `.hadolint.yaml`) |
+| secret scanning | `gitleaks` |
+| branding and tag agreement | `scripts/check-branding.sh` |
+| script unit tests | `tests/run.sh` |
+
+Without `--strict`, a missing tool is a warning rather than a failure, so the
+gate is usable from a plain checkout; CI installs every tool at a pinned version
+and checksum (`.github/actions/install-linters`) and runs `--strict`.
+
+The `image` job then builds the image and runs `scripts/image-smoke-test.sh`
+against it, which asserts the branding files really match the repository, the
+ZGS keyring exists and the source verifies, and the preinstalled tools are on
+`PATH` — including Node.js from a non-login shell, which nvm alone does not
+provide.
+
+## CIBuild and the release mirror
+
+| Workflow | Trigger | Does |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | pull request | gate + build + smoke test, nothing pushed |
+| [`cibuild.yml`](.github/workflows/cibuild.yml) | push to `main`, `v*` tag, manual | build, push to GHCR, publish a **draft** release |
+| [`release-mirror.yml`](.github/workflows/release-mirror.yml) | release `published` | retag the released digest as `latest`, `X`, `X.Y` |
+
+Images go to `ghcr.io/zitzhen/zhento-docker` and are always pushed under
+`sha-<commit>` and `<version>`. The release carries the image digest, a
+`docker save` archive, an SBOM and `SHA256SUMS`.
+
+`release-mirror` does not rebuild anything: it copies the digest recorded by the
+release to the moving tags with `buildx imagetools create`, so `latest` always
+points at bytes that passed the smoke test. Pre-releases only get their exact
+version tag. The workflow fails if the digest recorded in the release disagrees
+with the registry, which is how a moved tag is caught.
+
+### Required secrets and settings
+
+Nothing needs to be configured: both workflows use the automatic
+`GITHUB_TOKEN`. For the gate to actually block merges, mark **Gate** as a
+required status check on `main`.
+
+If a push to GHCR fails with a permissions error, the package namespace needs to
+allow the repository to write: *Settings → Actions → General → Workflow
+permissions* must allow read and write access, and the `zhento-docker` package
+under *Packages* must be linked to this repository.
 
 ## ZGS software source
 

@@ -1,0 +1,328 @@
+name: Release mirror
+
+# After a release is published, make the registry agree with it.
+#
+# Why this is its own workflow: the build pushes every image under an immutable
+# `sha-<commit>` tag plus its `X.Y.Z` tag, but "an image with this version
+# exists" is not the statement "this version is released". Publishing a release
+# is the human decision, so only then do the moving tags (`latest`, `X`, `X.Y`)
+# start pointing at the tested digest.
+#
+# Nothing is rebuilt. The released digest is copied to the new tags with
+# `buildx imagetools create`, which re-points the existing manifest and keeps
+# its attestations. The mirror therefore cannot drift from the bytes that passed
+# the smoke test.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to mirror (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two published versions must not race on `latest`; serialise per repository
+  # and never cancel a promotion half-way.
+  group: release-mirror
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      reference: ${{ steps.resolve.outputs.reference }}
+      asset_base: ${{ steps.resolve.outputs.asset_base }}
+
+    steps:
+      - name: Checkout the released tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The version comes from the tagged tree, so it cannot be spoofed by
+          # whatever happens to be on the default branch.
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+
+      - name: Resolve what is being mirrored
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            tag="$RELEASE_TAG"
+            prerelease="$RELEASE_PRERELEASE"
+          else
+            tag="$INPUT_TAG"
+            # A manual run has no release payload, so read the flag back: a
+            # pre-release must not be promoted to `latest`.
+            prerelease="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json isPrerelease --jq '.isPrerelease' 2>/dev/null || echo false)"
+          fi
+
+          if [[ -z "$tag" ]]; then
+            echo "::error title=No tag::no release tag was supplied"
+            exit 1
+          fi
+
+          # The tag must agree with the branding in the tree being mirrored;
+          # this also rejects anything that is not vX.Y.Z.
+          sh scripts/version.sh --check-tag "$tag"
+
+          version="$(sh scripts/version.sh)"
+          reference="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "reference=$reference"
+            echo "asset_base=zhento-docker-${version}-amd64"
+          } >>"$GITHUB_OUTPUT"
+
+          {
+            echo "### Mirroring ${tag}"
+            echo ""
+            echo "- version: \`${version}\`"
+            echo "- pre-release: ${prerelease}"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Verify the image digest
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+      packages: read
+
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Buildx
+        # imagetools is how the digest is read without pulling any layer.
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compare the release record with the registry
+        id: digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          REFERENCE: ${{ needs.resolve.outputs.reference }}
+          ASSET_BASE: ${{ needs.resolve.outputs.asset_base }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p digests
+
+          # The release carries the digest it was built from. Treat the asset as
+          # optional (older or hand-made releases may lack it) but authoritative
+          # when present, because it is what the release notes told users to pin.
+          recorded=""
+          if gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "${ASSET_BASE}.digest" \
+            --dir digests 2>/dev/null; then
+            recorded="$(tr -d '[:space:]' <"digests/${ASSET_BASE}.digest")"
+          fi
+
+          # Independent reading straight from the registry, by version tag.
+          from_registry="$(docker buildx imagetools inspect \
+            "${REFERENCE}:${VERSION}" --format '{{json .Manifest}}' 2>/dev/null |
+            jq -r '.digest // empty')" || from_registry=""
+
+          echo "recorded in the release: ${recorded:-<none>}"
+          echo "read from the registry:  ${from_registry:-<none>}"
+
+          if [[ -n "$recorded" && -n "$from_registry" && "$recorded" != "$from_registry" ]]; then
+            echo "::error title=Digest mismatch::the release records ${recorded} but ${REFERENCE}:${VERSION} is ${from_registry}. Refusing to mirror: the tag was moved after the release was built."
+            exit 1
+          fi
+
+          digest="${recorded:-$from_registry}"
+
+          if [[ -z "$digest" ]]; then
+            echo "::error title=Image not found::${REFERENCE}:${VERSION} does not exist and ${TAG} carries no ${ASSET_BASE}.digest asset. Was this release built by CIBuild?"
+            exit 1
+          fi
+
+          if [[ "$digest" != sha256:* ]]; then
+            echo "::error title=Malformed digest::'$digest' is not a sha256 digest"
+            exit 1
+          fi
+
+          # The manifest must actually be servable; a digest in a text file is
+          # not proof that the registry still has it.
+          if ! docker buildx imagetools inspect "${REFERENCE}@${digest}" >/dev/null 2>&1; then
+            echo "::error title=Unpullable digest::${REFERENCE}@${digest} is not available in the registry"
+            exit 1
+          fi
+
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+          {
+            echo "### Mirror check"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Release | \`${TAG}\` |"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Digest | \`${digest}\` |"
+            echo "| Recorded by the release | \`${recorded:-<none>}\` |"
+            echo "| Read from the registry | \`${from_registry:-<none>}\` |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  mirror:
+    name: Retag the verified digest
+    needs:
+      - resolve
+      - verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compose the tag set
+        id: tags
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Every release gets its exact version tag. The moving tags are what
+          # consumers pin to, so a pre-release must not get them: `latest`
+          # pointing at a release candidate is how people end up running a
+          # build the maintainers did not consider stable.
+          tags="$VERSION"
+
+          if [[ "$PRERELEASE" == "true" ]]; then
+            echo "pre-release: moving tags are not updated"
+          else
+            major="${VERSION%%.*}"
+            rest="${VERSION#*.}"
+            minor="${rest%%.*}"
+
+            tags="${VERSION}"$'\n'"${major}.${minor}"$'\n'"${major}"$'\n'"latest"
+          fi
+
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
+
+          echo "Tagging with:"
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            echo "  $tag"
+          done <<<"$tags"
+
+      - name: Copy the digest to the release tags
+        env:
+          REFERENCE: ${{ needs.resolve.outputs.reference }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # `imagetools create` rewrites only the manifest in the registry: no
+          # layer is re-uploaded and the attestations attached by the build carry
+          # over, which is what keeps the mirror identical to the release.
+          args=()
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            args+=(--tag "${REFERENCE}:${tag}")
+          done <<<"$TAGS"
+
+          docker buildx imagetools create "${args[@]}" "${REFERENCE}@${DIGEST}"
+
+      - name: Verify every tag points at the released digest
+        env:
+          REFERENCE: ${{ needs.resolve.outputs.reference }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Reading each tag back is the point of this workflow: the registry,
+          # not this script, decides what a tag means.
+          status=0
+          rows=""
+
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+
+            actual="$(docker buildx imagetools inspect "${REFERENCE}:${tag}" \
+              --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty')"
+
+            if [[ "$actual" == "$DIGEST" ]]; then
+              echo "ok ${tag} -> ${actual}"
+              rows+="| \`${tag}\` | \`${actual}\` |"$'\n'
+            else
+              echo "::error::${tag} points at '${actual}', expected ${DIGEST}"
+              rows+="| \`${tag}\` | ❌ \`${actual:-<none>}\` |"$'\n'
+              status=1
+            fi
+          done <<<"$TAGS"
+
+          [[ "$status" -eq 0 ]] || exit 1
+
+          {
+            echo "### Mirrored to GHCR"
+            echo ""
+            echo "| Tag | Digest |"
+            echo "|---|---|"
+            printf '%s' "$rows"
+            echo ""
+            echo "Source: \`${REFERENCE}@${DIGEST}\`"
+          } >>"$GITHUB_STEP_SUMMARY"

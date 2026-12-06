@@ -1,0 +1,22 @@
+# hadolint configuration for the zhenTo image Dockerfile.
+#
+# Run by scripts/check.sh (and therefore by CI) as `hadolint Dockerfile`.
+# Only rules that are accepted deliberately are listed here; each entry says
+# why, so a future reader can tell a decision from an oversight.
+#
+# https://github.com/hadolint/hadolint#configure
+
+# DL3045: COPY to a relative destination without WORKDIR.
+#
+# Every COPY in this Dockerfile copies a directory that is then referenced by a
+# path relative to / in the following RUN steps (/install-app/, add-zgs-source/,
+# ...), and those absolute paths are baked into the scripts' own defaults. A
+# WORKDIR would silently move them and is not what this image intends.
+ignored:
+  - DL3045
+
+# DL3009 (delete apt lists) and DL3059 (consolidate RUN) are reported as info,
+# which is below the failure threshold, so they stay visible in the log without
+# failing the gate. The remaining RUN instructions are separate on purpose: they
+# are the branding and packaging steps, and a failure should name the step that
+# broke rather than collapsing them into one layer.

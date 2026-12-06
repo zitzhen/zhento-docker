@@ -1,0 +1,272 @@
+#!/bin/sh
+# Copyright (C) 2026 ZIT STUDIO
+# Author: Oliver Lin <oliver@liuxiaozhen.dev>
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Assert that a built image really is the zhenTo image this repository
+# describes. The Dockerfile can only fail when a RUN step exits non-zero; it
+# cannot notice that a step succeeded while producing the wrong result (an
+# unbranded /etc/os-release, a ZGS source whose key no longer verifies, an
+# install-app script that quietly stopped installing anything). This script is
+# that second opinion, and it is what the CI gate and the release build run
+# against the image before either of them trusts it.
+#
+# Usage:
+#   image-smoke-test.sh IMAGE [--no-network] [--expect-version X.Y.Z]
+#
+# --no-network skips the apt checks that need to reach apt.zitzhen.cn, for
+# offline runs. Everything else works without network access.
+
+set -eu
+
+. "$(dirname "$0")/lib.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: image-smoke-test.sh IMAGE [options]
+
+  --no-network              skip checks that need apt.zitzhen.cn
+  --expect-version X.Y.Z    require this version instead of the repository's
+EOF
+}
+
+image=
+no_network=0
+expect_version=
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --no-network)
+            no_network=1
+            ;;
+        --expect-version)
+            [ "$#" -ge 2 ] || die "--expect-version needs a value"
+            expect_version=$2
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --*)
+            usage >&2
+            die "unknown option: $1"
+            ;;
+        *)
+            [ -z "$image" ] || die "only one image may be given"
+            image=$1
+            ;;
+    esac
+    shift
+done
+
+[ -n "$image" ] || {
+    usage >&2
+    die "no image given"
+}
+
+have docker || die "docker is required to inspect a built image"
+
+root=$(repo_root)
+
+if [ -z "$expect_version" ]; then
+    expect_version=$(sh "$root/scripts/version.sh") || exit 1
+fi
+
+# Run a command inside the image as root, with the branding payload mounted
+# read-only so the copies in the image can be compared byte for byte.
+in_image() {
+    docker run --rm \
+        -v "$root/edit-etc-issue:/checks:ro" \
+        "$image" "$@"
+}
+
+failures=0
+
+pass() {
+    printf '  ok   %s\n' "$*"
+}
+
+fail() {
+    printf '  FAIL %s\n' "$*" >&2
+    failures=$((failures + 1))
+}
+
+# expect_equal <label> <expected> <actual>
+expect_equal() {
+    if [ "$2" = "$3" ]; then
+        pass "$1"
+    else
+        fail "$1: expected '$2', got '$3'"
+    fi
+}
+
+# --- branding --------------------------------------------------------------
+
+info "Checking branding in $image"
+
+if ! in_image true >/dev/null 2>&1; then
+    die "image $image does not run"
+fi
+
+os_release=$(in_image cat /etc/os-release 2>/dev/null) ||
+    os_release=
+if [ -z "$os_release" ]; then
+    fail "/etc/os-release is missing"
+else
+    field() {
+        printf '%s\n' "$os_release" | sed -n "s/^$1=\"\\(.*\\)\"\$/\\1/p" | head -n 1
+    }
+
+    expect_equal "os-release NAME" "zhenTo" "$(field NAME)"
+    expect_equal "os-release VERSION_ID" "$expect_version" "$(field VERSION_ID)"
+    expect_equal "os-release PRETTY_NAME" "zhenTo $expect_version(docker)" \
+        "$(field PRETTY_NAME)"
+
+    # ID_LIKE is what lets apt and third-party tooling treat this as Ubuntu,
+    # and it must stay quoted: `ID_LIKE=ubuntu debian` is not valid shell when
+    # the file is sourced, which is exactly how os-release is normally read.
+    case "$(field ID_LIKE)" in
+        *ubuntu*) pass "os-release ID_LIKE mentions ubuntu" ;;
+        *) fail "os-release ID_LIKE does not mention ubuntu: '$(field ID_LIKE)'" ;;
+    esac
+
+    # Sourcing is the documented way to read it, so prove the file parses.
+    if in_image sh -c '. /etc/os-release' >/dev/null 2>&1; then
+        pass "/etc/os-release is valid shell"
+    else
+        fail "/etc/os-release cannot be sourced (unquoted value?)"
+    fi
+fi
+
+# The shipped issue files must be the exact bytes in the repository: a stray
+# quote or a lost trailing newline here is invisible until someone logs in.
+for pair in "issue:/etc/issue" "issue.net:/etc/issue.net"; do
+    src=${pair%%:*}
+    dst=${pair##*:}
+
+    if in_image cmp -s "/checks/$src" "$dst" 2>/dev/null; then
+        pass "$dst matches edit-etc-issue/$src"
+    else
+        fail "$dst differs from edit-etc-issue/$src"
+    fi
+done
+
+# --- ZGS software source ---------------------------------------------------
+
+info "Checking the ZGS software source"
+
+sources=$(in_image cat /etc/apt/sources.list.d/zgs.sources 2>/dev/null) ||
+    sources=
+if [ -z "$sources" ]; then
+    fail "/etc/apt/sources.list.d/zgs.sources is missing"
+else
+    for expected in \
+        "Types: deb" \
+        "URIs: https://apt.zitzhen.cn" \
+        "Suites: stable" \
+        "Components: main" \
+        "Architectures: amd64" \
+        "Signed-By: /etc/apt/keyrings/zgs.gpg"; do
+        case "$sources" in
+            *"$expected"*) pass "zgs.sources has '$expected'" ;;
+            *) fail "zgs.sources is missing '$expected'" ;;
+        esac
+    done
+fi
+
+# A zero-byte or absent keyring makes apt skip the source with only a warning,
+# which is exactly the silent failure the source is supposed to prevent.
+if in_image test -s /etc/apt/keyrings/zgs.gpg 2>/dev/null; then
+    pass "ZGS keyring is installed"
+else
+    fail "ZGS keyring /etc/apt/keyrings/zgs.gpg is missing or empty"
+fi
+
+# --- default user ----------------------------------------------------------
+
+# Documented behaviour is a root shell; containers that suddenly drop to a
+# non-root default break every `docker run image ...` recipe, so pin it.
+expect_equal "default user is root" "0" "$(in_image id -u 2>&1)"
+
+# --- preinstalled applications --------------------------------------------
+
+info "Checking preinstalled applications"
+
+# Every script under install-app/ except the runner is meant to have installed
+# something; require the tools that ship today to actually be callable.
+for tool in curl cargo; do
+    if in_image sh -c "command -v $tool >/dev/null 2>&1" 2>/dev/null; then
+        pass "$tool is on PATH"
+    else
+        fail "$tool is not installed"
+    fi
+done
+
+# Node.js comes from nvm, which only wires PATH from ~/.bashrc. That file
+# returns early for non-interactive shells, so assert the mode a
+# `docker run image node ...` invocation actually uses — and the login shell
+# too, because both are documented ways to use the image.
+if in_image sh -c 'command -v node >/dev/null 2>&1' 2>/dev/null; then
+    pass "node is on PATH (non-login shell)"
+else
+    fail "node is not on PATH in a non-login shell"
+fi
+
+if in_image bash -lc 'command -v node >/dev/null 2>&1' 2>/dev/null; then
+    pass "node is on PATH (login shell)"
+else
+    fail "node is not on PATH in a login shell"
+fi
+
+node_version=$(in_image sh -c 'node --version' 2>/dev/null) || node_version=
+case "$node_version" in
+    v24.*) pass "node reports $node_version" ;;
+    "") fail "node reports no version" ;;
+    *) fail "node is $node_version, expected v24.x" ;;
+esac
+
+if in_image sh -c 'command -v npm >/dev/null 2>&1' 2>/dev/null; then
+    pass "npm is available next to node"
+else
+    fail "npm is not installed alongside node"
+fi
+
+# --- package indexes -------------------------------------------------------
+
+if [ "$no_network" -eq 1 ]; then
+    info "Skipping the apt index check (--no-network)"
+else
+    info "Refreshing the package index (this proves the source verifies)"
+
+    if in_image apt-get update >/dev/null 2>&1; then
+        pass "apt-get update succeeded"
+    else
+        fail "apt-get update failed"
+    fi
+
+    # apt only warns when it skips a repository whose signature it does not
+    # trust, and still exits 0, so the fetched index is what must be checked.
+    if in_image test -f /var/lib/apt/lists/apt.zitzhen.cn_dists_stable_InRelease 2>/dev/null; then
+        pass "the ZGS index was fetched and verified"
+    else
+        fail "apt.zitzhen.cn was not fetched; the ZGS key or network is broken"
+    fi
+
+    # A verified index that resolves nothing is still a broken image, so make
+    # apt plan an install of a package the ZGS source provides.
+    if in_image apt-get install -sy --no-install-recommends cargo >/dev/null 2>&1; then
+        pass "packages resolve against the merged sources"
+    else
+        fail "cargo does not resolve from the merged sources"
+    fi
+fi
+
+# --- summary ---------------------------------------------------------------
+
+if [ "$failures" -ne 0 ]; then
+    printf '\nerror: %d check(s) failed for %s\n' "$failures" "$image" >&2
+    exit 1
+fi
+
+info "All checks passed for $image"

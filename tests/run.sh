@@ -1,0 +1,354 @@
+#!/bin/sh
+# Copyright (C) 2026 ZIT STUDIO
+# Author: Oliver Lin <oliver@liuxiaozhen.dev>
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Unit tests for the repository scripts. Runs with nothing but a POSIX shell:
+# no bats, no docker, no network. Each test builds a throwaway fixture tree and
+# drives the script under test with REPO_ROOT pointed at it, which is the whole
+# reason repo_root() honours that variable.
+#
+# Run: sh tests/run.sh          (or scripts/check.sh, which calls it)
+
+set -eu
+
+TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$TESTS_DIR/.." && pwd)
+
+passed=0
+failed=0
+
+# --- harness ---------------------------------------------------------------
+
+tmp_dirs=
+
+cleanup() {
+    for dir in $tmp_dirs; do
+        rm -rf "$dir"
+    done
+}
+trap cleanup EXIT INT TERM
+
+# A fresh fixture directory, removed when the run ends.
+fixture() {
+    dir=$(mktemp -d) || return 1
+    tmp_dirs="$tmp_dirs $dir"
+    printf '%s\n' "$dir"
+}
+
+ok() {
+    passed=$((passed + 1))
+    printf '  ok   %s\n' "$*"
+}
+
+# Succeed only when the named command is on PATH. Defined here rather than
+# sourced from scripts/lib.sh, so the tests never depend on the code under test.
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+not_ok() {
+    failed=$((failed + 1))
+    printf '  FAIL %s\n' "$*" >&2
+}
+
+# expect_success <description> <command...>
+expect_success() {
+    desc=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        ok "$desc"
+    else
+        not_ok "$desc (expected success)"
+    fi
+}
+
+# expect_failure <description> <command...>
+expect_failure() {
+    desc=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        not_ok "$desc (expected failure, got success)"
+    else
+        ok "$desc"
+    fi
+}
+
+# expect_output <description> <expected> <command...>
+expect_output() {
+    desc=$1
+    expected=$2
+    shift 2
+
+    actual=$("$@" 2>/dev/null) || actual="<script failed>"
+    if [ "$actual" = "$expected" ]; then
+        ok "$desc"
+    else
+        not_ok "$desc (expected '$expected', got '$actual')"
+    fi
+}
+
+# expect_contains <description> <needle> <haystack>
+expect_contains() {
+    desc=$1
+    needle=$2
+    haystack=$3
+
+    case "$haystack" in
+        *"$needle"*) ok "$desc" ;;
+        *) not_ok "$desc (missing '$needle' in '$haystack')" ;;
+    esac
+}
+
+# A fixture repository shaped like this one, with a given VERSION_ID.
+make_repo() {
+    ver=$1
+    dir=$(fixture)
+    mkdir -p "$dir/edit-os-release" "$dir/edit-etc-issue" "$dir/scripts"
+
+    cat >"$dir/edit-os-release/os-release" <<EOF
+PRETTY_NAME="zhenTo ${ver}(docker)"
+NAME="zhenTo"
+VERSION_ID="${ver}"
+ID_LIKE="ubuntu debian"
+EOF
+
+    printf 'zhenTo(docker) \\n \\l\n' >"$dir/edit-etc-issue/issue"
+    printf 'zhenTo(docker)\n' >"$dir/edit-etc-issue/issue.net"
+
+    # The scripts are copied so they resolve lib.sh from the fixture.
+    cp "$REPO/scripts/lib.sh" "$REPO/scripts/version.sh" \
+        "$REPO/scripts/check-branding.sh" "$dir/scripts/"
+
+    printf '%s\n' "$dir"
+}
+
+# --- version.sh ------------------------------------------------------------
+
+echo "version.sh"
+
+repo=$(make_repo 1.2.3)
+
+expect_output "prints VERSION_ID" "1.2.3" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh"
+expect_output "--tag prefixes v" "v1.2.3" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --tag
+expect_success "--check-tag accepts the matching tag" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --check-tag v1.2.3
+expect_failure "--check-tag rejects a different version" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --check-tag v1.2.4
+expect_failure "--check-tag rejects a prefix-only tag" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --check-tag v1.2
+expect_failure "--check-tag rejects an empty tag" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --check-tag ""
+expect_failure "--check-tag rejects an unrelated tag" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --check-tag latest
+
+# A version that is not X.Y.Z has no derivable tag and must be rejected rather
+# than producing "v1.2" or "v1.2.3-rc1" by accident.
+repo_bad=$(make_repo "1.2")
+expect_failure "rejects a version that is not X.Y.Z" \
+    env REPO_ROOT="$repo_bad" sh "$REPO/scripts/version.sh"
+
+repo_empty=$(fixture)
+mkdir -p "$repo_empty/edit-os-release"
+printf 'NAME="zhenTo"\n' >"$repo_empty/edit-os-release/os-release"
+expect_failure "rejects an os-release without VERSION_ID" \
+    env REPO_ROOT="$repo_empty" sh "$REPO/scripts/version.sh"
+
+expect_failure "rejects a missing os-release" \
+    env REPO_ROOT="$repo_empty/nope" sh "$REPO/scripts/version.sh"
+
+# VERSION (the display string) must not be mistaken for VERSION_ID.
+repo_version=$(fixture)
+mkdir -p "$repo_version/edit-os-release"
+cat >"$repo_version/edit-os-release/os-release" <<'EOF'
+VERSION="9.9.9"
+VERSION_ID="0.1.0"
+EOF
+expect_output "reads VERSION_ID, not VERSION" "0.1.0" \
+    env REPO_ROOT="$repo_version" sh "$REPO/scripts/version.sh"
+
+# A commented-out assignment must be ignored.
+repo_comment=$(fixture)
+mkdir -p "$repo_comment/edit-os-release"
+cat >"$repo_comment/edit-os-release/os-release" <<'EOF'
+#VERSION_ID="1.0.0"
+VERSION_ID="2.0.0"
+EOF
+expect_output "ignores a commented VERSION_ID" "2.0.0" \
+    env REPO_ROOT="$repo_comment" sh "$REPO/scripts/version.sh"
+
+# Usage errors are failures, not silent successes.
+expect_failure "rejects an unknown argument" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --bogus
+expect_success "--help exits 0" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/version.sh" --help
+
+# --- check-branding.sh -----------------------------------------------------
+
+echo "check-branding.sh"
+
+expect_success "accepts a consistent tree" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/check-branding.sh"
+expect_success "accepts a matching --tag" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/check-branding.sh" --tag v1.2.3
+expect_failure "rejects a mismatched --tag" \
+    env REPO_ROOT="$repo" sh "$REPO/scripts/check-branding.sh" --tag v9.9.9
+
+# PRETTY_NAME drifting from VERSION_ID is the most likely branding mistake.
+repo_pretty=$(make_repo 1.2.3)
+sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="zhenTo 9.9.9(docker)"/' \
+    "$repo_pretty/edit-os-release/os-release"
+expect_failure "rejects a PRETTY_NAME that disagrees with VERSION_ID" \
+    env REPO_ROOT="$repo_pretty" sh "$REPO/scripts/check-branding.sh"
+
+# Unquoted ID_LIKE breaks sourcing, which is how os-release is normally read.
+repo_idlike=$(make_repo 1.2.3)
+sed -i 's/^ID_LIKE=.*/ID_LIKE=ubuntu debian/' \
+    "$repo_idlike/edit-os-release/os-release"
+expect_failure "rejects an unquoted ID_LIKE" \
+    env REPO_ROOT="$repo_idlike" sh "$REPO/scripts/check-branding.sh"
+
+# CRLF in a banner file is invisible until someone logs in.
+repo_crlf=$(make_repo 1.2.3)
+printf 'zhenTo(docker) \\n \\l\r\n' >"$repo_crlf/edit-etc-issue/issue"
+expect_failure "rejects CRLF in /etc/issue" \
+    env REPO_ROOT="$repo_crlf" sh "$REPO/scripts/check-branding.sh"
+
+repo_missing=$(make_repo 1.2.3)
+rm -f "$repo_missing/edit-etc-issue/issue.net"
+expect_failure "rejects a missing issue.net" \
+    env REPO_ROOT="$repo_missing" sh "$REPO/scripts/check-branding.sh"
+
+# --- release-manifest.sh ---------------------------------------------------
+
+echo "release-manifest.sh"
+
+assetdir=$(fixture)
+printf 'image bytes\n' >"$assetdir/zhento-docker-1.2.3-amd64.tar.zst"
+printf 'checksum text\n' >"$assetdir/zhento-docker-1.2.3-amd64.tar.zst.sha256"
+outdir=$(fixture)
+
+expect_success "writes a manifest and checksums" \
+    sh "$REPO/scripts/release-manifest.sh" \
+    --version 1.2.3 \
+    --asset "$assetdir/zhento-docker-1.2.3-amd64.tar.zst" \
+    --asset "$assetdir/zhento-docker-1.2.3-amd64.tar.zst.sha256" \
+    --image ghcr.io/zitzhen/zhento-docker:1.2.3 \
+    --digest sha256:deadbeef \
+    --dir "$outdir"
+
+if [ -f "$outdir/SHA256SUMS" ]; then
+    ok "SHA256SUMS exists"
+else
+    not_ok "SHA256SUMS exists"
+fi
+
+# The checksums must actually verify next to the assets.
+cp "$assetdir"/* "$outdir"/
+if (cd "$outdir" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+    ok "sha256sum -c accepts the generated list"
+else
+    not_ok "sha256sum -c accepts the generated list"
+fi
+
+manifest="$outdir/zhento-docker-1.2.3.json"
+if [ -f "$manifest" ]; then
+    ok "manifest is named after the version"
+else
+    not_ok "manifest is named after the version"
+fi
+
+if have jq; then
+    expect_output "manifest records the version" "1.2.3" \
+        jq -r .version "$manifest"
+    expect_output "manifest records the tag" "v1.2.3" \
+        jq -r .tag "$manifest"
+    expect_output "manifest records the digest" "sha256:deadbeef" \
+        jq -r .digest "$manifest"
+    expect_output "manifest lists both assets" "2" \
+        jq -r '.assets | length' "$manifest"
+else
+    printf '  skip  jq not installed, not validating manifest JSON\n'
+fi
+
+# Paths with spaces must stay one asset rather than splitting into words.
+spaced=$(fixture)
+printf 'x\n' >"$spaced/has space.tar.zst"
+spaced_out=$(fixture)
+expect_success "accepts an asset path with spaces" \
+    sh "$REPO/scripts/release-manifest.sh" --version 1.2.3 \
+    --asset "$spaced/has space.tar.zst" --dir "$spaced_out"
+if grep -q 'has space.tar.zst' "$spaced_out/SHA256SUMS" 2>/dev/null; then
+    ok "records the spaced asset under its basename"
+else
+    not_ok "records the spaced asset under its basename"
+fi
+
+expect_failure "rejects a missing asset" \
+    sh "$REPO/scripts/release-manifest.sh" --version 1.2.3 \
+    --asset "$assetdir/does-not-exist.tar.zst" --dir "$(fixture)"
+expect_failure "rejects a bad version" \
+    sh "$REPO/scripts/release-manifest.sh" --version 1.2 \
+    --asset "$assetdir/zhento-docker-1.2.3-amd64.tar.zst" --dir "$(fixture)"
+expect_failure "requires --version" \
+    sh "$REPO/scripts/release-manifest.sh" \
+    --asset "$assetdir/zhento-docker-1.2.3-amd64.tar.zst" --dir "$(fixture)"
+expect_failure "requires at least one --asset" \
+    sh "$REPO/scripts/release-manifest.sh" --version 1.2.3 --dir "$(fixture)"
+
+# A failed run must not leave a checksum file behind that looks usable.
+leftover=$(fixture)
+sh "$REPO/scripts/release-manifest.sh" --version 1.2.3 \
+    --asset "$assetdir/missing.tar.zst" --dir "$leftover" >/dev/null 2>&1 || true
+if [ -f "$leftover/SHA256SUMS" ]; then
+    not_ok "a failed run leaves no SHA256SUMS"
+else
+    ok "a failed run leaves no SHA256SUMS"
+fi
+
+# --- image-smoke-test.sh argument handling ---------------------------------
+
+echo "image-smoke-test.sh"
+
+expect_failure "requires an image argument" \
+    sh "$REPO/scripts/image-smoke-test.sh"
+expect_failure "rejects an unknown option" \
+    sh "$REPO/scripts/image-smoke-test.sh" some-image --bogus
+expect_success "--help exits 0" \
+    sh "$REPO/scripts/image-smoke-test.sh" --help
+
+# --- Dockerfile contract ---------------------------------------------------
+
+echo "Dockerfile and layout"
+
+if [ -f "$REPO/Dockerfile" ]; then
+    ok "Dockerfile exists"
+else
+    not_ok "Dockerfile exists"
+fi
+
+# Every script under install-app/ except run.sh is executed by the runner; a
+# script without a matching entry point silently does nothing. Assert that the
+# runner globs (it iterates *.sh), so a new file is picked up automatically and
+# no list has to be maintained here.
+runner="$REPO/install-app/run.sh"
+if grep -q '\*\.sh' "$runner" 2>/dev/null; then
+    ok "install-app/run.sh installs every *.sh"
+else
+    not_ok "install-app/run.sh installs every *.sh"
+fi
+
+# The Dockerfile must run the runner, otherwise the app scripts never execute.
+if grep -q 'install-app/run.sh' "$REPO/Dockerfile" 2>/dev/null; then
+    ok "Dockerfile runs the install-app runner"
+else
+    not_ok "Dockerfile runs the install-app runner"
+fi
+
+# --- summary ---------------------------------------------------------------
+
+printf '\n%d passed, %d failed\n' "$passed" "$failed"
+
+[ "$failed" -eq 0 ] || exit 1
