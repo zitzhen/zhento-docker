@@ -210,7 +210,7 @@ info "Checking preinstalled applications"
 
 # Every script under install-app/ except the runner is meant to have installed
 # something; require the tools that ship today to actually be callable.
-for tool in curl cargo git python3 python pip3 unzip; do
+for tool in curl cargo git python3 python pip3 unzip xz; do
     if in_image sh -c "command -v $tool >/dev/null 2>&1" 2>/dev/null; then
         pass "$tool is on PATH"
     else
@@ -233,6 +233,17 @@ if in_image sh -c '
     pass "unzip can extract a .zip archive"
 else
     fail "unzip cannot extract a .zip archive"
+fi
+
+# Being on PATH is not the same as working, and a round trip is cheap: compress
+# something, decompress it, and compare. No network, no fixture.
+if in_image sh -c '
+    printf "roundtrip\n" | xz -c > /tmp/xz-check.xz &&
+        test "$(xz -dc /tmp/xz-check.xz)" = roundtrip
+' >/dev/null 2>&1; then
+    pass "xz compresses and decompresses"
+else
+    fail "xz round trip failed"
 fi
 
 # Node.js comes from nvm, which only wires PATH from ~/.bashrc. That file

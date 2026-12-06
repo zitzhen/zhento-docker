@@ -60,6 +60,7 @@ to be registered.
 | `cargo.sh` | Rust toolchain (`cargo`, `rustc`) |
 | `git.sh` | `git`, plus `openssh-client` and `ca-certificates` from its recommends |
 | `unzip.sh` | `unzip` |
+| `xz.sh` | `xz` |
 | `node-js.sh` | Node.js 24 via nvm, linked into `/usr/local/bin` |
 | `python.sh` | `python3` and `python`, `pip`, `venv` |
 
