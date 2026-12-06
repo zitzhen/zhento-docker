@@ -172,7 +172,7 @@ write_sources() {
     # deb822: one stanza, absolute Signed-By so apt does not have to search the
     # trusted keyrings for the right key.
     tmp="$SOURCES_FILE.tmp"
-    if ! cat >"$tmp" <<EOF
+    if ! cat >"$tmp" <<EOF; then
 # ZGS — ZIT General Software Source
 # https://apt.zitzhen.cn — maintainer: ZIT Studio <https://zitzhen.cn/>
 # Managed by add-zgs-source.sh; edit that script instead of this file.
@@ -183,7 +183,6 @@ Components: $ZGS_COMPONENT
 Architectures: $ZGS_ARCH
 Signed-By: $KEYRING
 EOF
-    then
         echo "write $SOURCES_FILE fail error!" >&2
         rm -f "$tmp"
         return 1
