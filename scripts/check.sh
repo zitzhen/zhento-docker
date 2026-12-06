@@ -244,6 +244,23 @@ check_unit_tests() {
     fi
 }
 
+# --- Developer Certificate of Origin ---------------------------------------
+
+# Only meaningful for a change under review, which is the only situation where
+# "the commits this adds" is a well-defined set. A plain local run has no base
+# to compare against, so the check is opt-in rather than part of every gate run:
+# failing a maintainer's working tree for a missing trailer on `main` history
+# would be noise. `scripts/check-dco.sh` can always be run directly.
+check_dco() {
+    [ "${DCO_RANGE:-}" != "" ] || return 0
+
+    if sh scripts/check-dco.sh "$DCO_RANGE"; then
+        pass "commits in $DCO_RANGE are signed off"
+    else
+        fail "DCO: some commits in $DCO_RANGE are not signed off"
+    fi
+}
+
 # --- main ------------------------------------------------------------------
 
 info "Running the repository gate in $root"
@@ -257,6 +274,7 @@ check_hadolint
 check_gitleaks
 check_branding
 check_unit_tests
+check_dco
 
 # --- summary ---------------------------------------------------------------
 

@@ -419,6 +419,88 @@ else
     not_ok "no caller of build-image.yml was found"
 fi
 
+# --- check-dco.sh ----------------------------------------------------------
+
+echo "check-dco.sh"
+
+# A throwaway repository, because this check reads commit history: the fixture
+# has to own its own commits rather than borrow the repository's.
+#
+# Identity is pinned locally so the test does not depend on the machine having
+# a git user configured, and committer and author are forced to agree so a
+# global setting cannot make the "matches the author" rule untestable.
+dco_repo=$(fixture)
+(
+    cd "$dco_repo" || exit 1
+    git init -q .
+    git config user.name "DCO Tester"
+    git config user.email "dco@example.com"
+    git config commit.gpgsign false
+) || not_ok "could not create the DCO fixture repository"
+
+# commit <message>: an empty commit as DCO Tester.
+dco_commit() {
+    (
+        cd "$dco_repo" || exit 1
+        GIT_AUTHOR_NAME="DCO Tester" GIT_AUTHOR_EMAIL="dco@example.com" \
+            GIT_COMMITTER_NAME="DCO Tester" GIT_COMMITTER_EMAIL="dco@example.com" \
+            git commit -q --allow-empty "$@"
+    )
+}
+
+# The point of using git's trailer parser rather than grepping the message: a
+# line that merely mentions the tag in prose is not a signature.
+dco_commit -m "base commit"
+
+# Each case inspects only the commit it just created. Checking the whole range
+# would re-report the intentionally unsigned commits from the cases before it.
+dco_commit -s -m "properly signed"
+expect_success "accepts a commit with a matching Signed-off-by" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" "HEAD^..HEAD"
+
+dco_commit -m "not signed at all"
+expect_failure "rejects a commit with no Signed-off-by" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" "HEAD^..HEAD"
+
+# A prose mention must not be accepted, or the check is trivially bypassed.
+dco_commit -m "$(printf 'prose mention\n\nI forgot the Signed-off-by: DCO Tester <dco@example.com> trailer.')"
+expect_failure "rejects a Signed-off-by that is not in the trailer block" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" "HEAD^..HEAD"
+
+dco_commit -m "$(printf 'someone else signed it\n\nSigned-off-by: Other Person <other@example.com>')"
+expect_failure "rejects a Signed-off-by that does not match the author" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" "HEAD^..HEAD"
+
+# Several trailers are legal and any one matching is enough; this is what a
+# rebase over a branch with a co-author produces.
+dco_commit -m "$(printf 'co-authored\n\nSigned-off-by: Other Person <other@example.com>\nSigned-off-by: DCO Tester <dco@example.com>')"
+expect_success "accepts a matching trailer among several" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" "HEAD^..HEAD"
+
+expect_success "--help exits 0" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" --help
+
+expect_failure "rejects an unknown option" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" --bogus
+
+expect_failure "rejects a range that cannot be resolved" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" no-such-rev..HEAD
+
+# An empty range is a pass, not an error: a branch with no commits of its own
+# has nothing to sign off.
+expect_success "an empty range passes" \
+    env REPO_ROOT="$dco_repo" sh "$REPO/scripts/check-dco.sh" "HEAD..HEAD"
+
+# The gate only runs the DCO check when DCO_RANGE is set, so a plain local run
+# is not failed by history that predates the policy. Reading the source is
+# enough here: running the whole gate twice to observe one line would dominate
+# the test suite's runtime.
+if grep -q '\[ "${DCO_RANGE:-}" != "" \] || return 0' "$REPO/scripts/check.sh"; then
+    ok "the gate skips the DCO check unless DCO_RANGE is set"
+else
+    not_ok "the gate does not gate the DCO check on DCO_RANGE"
+fi
+
 # --- summary ---------------------------------------------------------------
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
