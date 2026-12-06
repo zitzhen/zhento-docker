@@ -210,13 +210,26 @@ info "Checking preinstalled applications"
 
 # Every script under install-app/ except the runner is meant to have installed
 # something; require the tools that ship today to actually be callable.
-for tool in curl cargo git python3 python pip3 unzip xz; do
+for tool in curl cargo git python3 python pip3 make unzip xz; do
     if in_image sh -c "command -v $tool >/dev/null 2>&1" 2>/dev/null; then
         pass "$tool is on PATH"
     else
         fail "$tool is not installed"
     fi
 done
+
+# Presence on PATH is not the point; running a Makefile is. A throwaway target
+# proves the binary actually works, with no network and no fixture.
+if in_image sh -c '
+    d=$(mktemp -d) || exit 1
+    cd "$d" || exit 1
+    printf "all:\n\t@echo make-works\n" > Makefile
+    test "$(make 2>/dev/null)" = make-works
+' >/dev/null 2>&1; then
+    pass "make runs a Makefile"
+else
+    fail "make cannot run a Makefile"
+fi
 
 # `unzip` being on PATH is not the same as the image being able to open a .zip,
 # and the point of preinstalling it is the latter. A tiny archive is built and

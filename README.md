@@ -59,6 +59,7 @@ to be registered.
 | `curl.sh` | `curl` |
 | `cargo.sh` | Rust toolchain (`cargo`, `rustc`) |
 | `git.sh` | `git`, plus `openssh-client` and `ca-certificates` from its recommends |
+| `make.sh` | `make` |
 | `unzip.sh` | `unzip` |
 | `xz.sh` | `xz` |
 | `node-js.sh` | Node.js 24 via nvm, linked into `/usr/local/bin` |
