@@ -210,7 +210,7 @@ info "Checking preinstalled applications"
 
 # Every script under install-app/ except the runner is meant to have installed
 # something; require the tools that ship today to actually be callable.
-for tool in curl cargo python3 python pip3; do
+for tool in curl cargo git python3 python pip3; do
     if in_image sh -c "command -v $tool >/dev/null 2>&1" 2>/dev/null; then
         pass "$tool is on PATH"
     else
@@ -283,6 +283,22 @@ else
     fail "python3 -m venv failed"
 fi
 
+# --- git -------------------------------------------------------------------
+
+# git is installed because both package managers shell out to it for VCS
+# dependencies, so its presence is not the thing worth asserting -- the failure
+# mode it prevents is.
+#
+# SSH is what a careless install loses: openssh-client arrives only as a
+# recommended package, so `--no-install-recommends` leaves `git clone
+# git@github.com:...` failing with "ssh: not found" while https keeps working,
+# which is easy to miss. The binary is checked here, without network.
+if in_image sh -c 'command -v ssh >/dev/null 2>&1' 2>/dev/null; then
+    pass "ssh is available for git's SSH transport"
+else
+    fail "ssh is missing; git clone over git@github.com: would fail"
+fi
+
 # --- package indexes -------------------------------------------------------
 
 if [ "$no_network" -eq 1 ]; then
@@ -320,6 +336,17 @@ else
         pass "pip3 installs from PyPI into the system environment"
     else
         fail "pip3 could not install a package from PyPI"
+    fi
+
+    # The reason git is installed: pip resolves a VCS requirement by running
+    # `git version` first and aborting with "Cannot find command 'git'" when it
+    # is absent. Resolving one exercises that path without installing anything.
+    if in_image pip3 install --quiet --no-cache-dir --target /tmp/pip-vcs \
+        --index-url https://pypi.org/simple \
+        "git+https://github.com/psf/requests.git@v2.31.0" >/dev/null 2>&1; then
+        pass "pip3 can install a VCS requirement through git"
+    else
+        fail "pip3 cannot install a VCS requirement; git is missing or broken"
     fi
 fi
 

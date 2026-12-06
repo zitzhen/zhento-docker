@@ -58,8 +58,17 @@ to be registered.
 |---|---|
 | `curl.sh` | `curl` |
 | `cargo.sh` | Rust toolchain (`cargo`, `rustc`) |
+| `git.sh` | `git`, plus `openssh-client` and `ca-certificates` from its recommends |
 | `node-js.sh` | Node.js 24 via nvm, linked into `/usr/local/bin` |
 | `python.sh` | `python3` and `python`, `pip`, `venv` |
+
+`git` is a hard dependency of the other three rather than a convenience: pip
+aborts a VCS requirement with `Cannot find command 'git'`, and npm fails one
+with `spawn git: ENOENT`, so an image shipping both package managers without
+git cannot install a large part of their ecosystems. `git.sh` keeps apt's
+recommended packages because `openssh-client` arrives only that way — without
+it `git clone git@github.com:...` fails with `ssh: not found` while https keeps
+working, which is easy to miss until someone clones a private repository.
 
 ### Python and PEP 668
 
