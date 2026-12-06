@@ -1,0 +1,121 @@
+#!/bin/sh
+# Copyright (C) 2026 ZIT STUDIO
+# Author: Oliver Lin <oliver@liuxiaozhen.dev>
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Ensure every commit carries a Developer Certificate of Origin sign-off.
+#
+# Installed as `commit-msg` through `core.hooksPath=.githooks` (run
+# `scripts/install-hooks.sh` once per clone), so the trailer is added when the
+# commit is created rather than being reported afterwards by CI. CI still
+# enforces it: a hook is local, optional, and can be bypassed with --no-verify,
+# which is exactly why the check also lives in .github/workflows/ci.yml.
+#
+# Behaviour:
+#   - no Signed-off-by            append one for the commit author, then allow
+#   - a matching Signed-off-by    do nothing
+#   - only a mismatched sign-off  refuse the commit, and say why
+#
+# The middle case matters: appending our own line next to somebody else's would
+# produce a commit that looks signed off by two people while the DCO check
+# rejects it anyway. Refusing surfaces the problem while the message is still
+# editable, instead of failing in CI minutes later.
+
+set -eu
+
+msgfile=${1:-}
+[ -n "$msgfile" ] || {
+    echo "commit-msg: no message file given" >&2
+    exit 1
+}
+[ -f "$msgfile" ] || {
+    echo "commit-msg: $msgfile does not exist" >&2
+    exit 1
+}
+
+# A merge commit needs no sign-off: it introduces no authorship, which is the
+# same reason scripts/check-dco.sh skips them.
+if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
+    exit 0
+fi
+
+# The identity that will author the commit. Reading the environment first is
+# deliberate: GIT_AUTHOR_IDENT already accounts for GIT_AUTHOR_NAME/EMAIL,
+# user.name/email and any `-c` override, so this cannot disagree with what git
+# is about to write.
+if ! author=$(git var GIT_AUTHOR_IDENT 2>/dev/null); then
+    echo "commit-msg: cannot determine the commit author; is user.name/user.email set?" >&2
+    exit 1
+fi
+
+# "Oliver Lin <oliver@liuxiaozhen.dev> 1765300000 +0800" -> "Oliver Lin <...>"
+author=$(printf '%s' "$author" | sed 's/[[:space:]][0-9][0-9]* [+-][0-9][0-9]*$//')
+
+# Trailer parsing is delegated to git so that a "Signed-off-by:" quoted in the
+# message body is not mistaken for a signature, matching scripts/check-dco.sh.
+signoffs=$(git interpret-trailers --parse "$msgfile" 2>/dev/null |
+    sed -n 's/^[Ss]igned-off-[Bb]y:[[:space:]]*//p')
+
+squeeze() {
+    printf '%s' "$1" | tr -s ' '
+}
+
+want=$(squeeze "$author")
+have_match=0
+mismatch=
+
+if [ -n "$signoffs" ]; then
+    old_ifs=$IFS
+    IFS='
+'
+    for signoff in $signoffs; do
+        [ -n "$signoff" ] || continue
+        if [ "$(squeeze "$signoff")" = "$want" ]; then
+            have_match=1
+            break
+        fi
+        [ -n "$mismatch" ] || mismatch=$signoff
+    done
+    IFS=$old_ifs
+fi
+
+if [ "$have_match" -eq 1 ]; then
+    exit 0
+fi
+
+if [ -n "$mismatch" ]; then
+    cat >&2 <<EOF
+commit-msg: this message is signed off by someone who is not the author.
+
+    author:      $author
+    signed off:  $mismatch
+
+The DCO requires the sign-off to name the person who wrote the commit, so this
+would be rejected by CI. Fix the Signed-off-by line, or author the commit as
+that person, then try again.
+EOF
+    exit 1
+fi
+
+# No trailer at all: add one. `--if-exists doNothing` keeps this idempotent, and
+# `--where end` places it in the trailer block rather than the middle of the
+# message, which is what the DCO check looks at.
+#
+# Written to a temporary file first: interpret-trailers has no in-place mode, and
+# a redirection straight onto $msgfile would truncate the message before reading
+# it. mktemp keeps the partial file out of the repository when anything fails.
+tmp=$(mktemp) || {
+    echo "commit-msg: could not create a temporary file" >&2
+    exit 1
+}
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+if git interpret-trailers --if-exists doNothing --where end \
+    --trailer "Signed-off-by: $author" "$msgfile" >"$tmp"; then
+    mv -f "$tmp" "$msgfile"
+    echo "commit-msg: added Signed-off-by: $author" >&2
+else
+    # Not fatal: the trailer is a convenience here, and CI will report the
+    # commit as unsigned if it really is missing.
+    echo "commit-msg: could not add a sign-off; add it with 'git commit -s'" >&2
+fi
