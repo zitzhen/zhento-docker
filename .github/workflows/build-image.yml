@@ -33,18 +33,25 @@ on:
         description: Fully qualified image reference without a tag
         value: ${{ jobs.build.outputs.reference }}
 
-permissions:
-  contents: read
+# No `permissions` key on purpose, at either level.
+#
+# A called workflow can only keep or downgrade the token its caller grants, and
+# a declaration here is applied on top of the caller's grant: declaring
+# `packages: write` made every run started by a read-only caller fail at startup
+# (CI's validate build), while a top-level `contents: read` would strip the
+# `packages: write` that the pushing caller grants.
+#
+# So the caller decides, which is also the least-privilege arrangement:
+#   ci.yml      grants contents: read            (never pushes)
+#   cibuild.yml grants packages: write           (pushes to GHCR)
+#
+# Omitting the key makes the job inherit exactly what the caller granted.
 
 jobs:
   build:
     name: Build and verify image
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-
-    permissions:
-      contents: read
-      packages: write
 
     outputs:
       digest: ${{ steps.build.outputs.digest }}
