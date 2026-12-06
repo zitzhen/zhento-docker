@@ -27,7 +27,7 @@ install_apps() {
 
         found=1
         echo "==> Running ${app}"
-        sh "$app"
+        bash "$app"
     done
 
     [ "$found" -eq 1 ] || echo "==> No scripts under install-app/"
