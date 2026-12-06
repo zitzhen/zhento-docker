@@ -33,6 +33,14 @@ A tag that disagrees with `VERSION_ID` fails the build, and CIBuild refuses to
 touch a release for a version that is already published — bump the version
 instead of re-releasing one.
 
+Note what that means for a version that is *not* yet published. CIBuild runs on
+every push to `main` and always pushes `:<VERSION_ID>`, so while a version is
+still a draft, each merge moves that registry tag to freshly built bytes. The
+draft's assets and digest follow the latest build, and `:0.1.0` no longer
+identifies one immutable set of bytes. Pinning by digest (`@sha256:…`) stays
+correct; pinning by version tag does not until the release is published and the
+version is bumped. Bump `VERSION_ID` before publishing rather than after.
+
 ### Identity fields
 
 `os-release` is copied over the base image's file verbatim, so every field it
@@ -168,9 +176,22 @@ with the registry, which is how a moved tag is caught.
 
 ### Required secrets and settings
 
-Nothing needs to be configured: both workflows use the automatic
-`GITHUB_TOKEN`. For the gate to actually block merges, mark **Gate** as a
-required status check on `main`.
+Nothing needs to be configured for the workflows themselves: they use the
+automatic `GITHUB_TOKEN`.
+
+`main` is protected by a repository ruleset (`main protection`), not by classic
+branch protection, so it is managed under *Settings → Rules → Rulesets*:
+
+| Rule | Effect |
+|---|---|
+| `deletion` | `main` cannot be deleted |
+| `non_fast_forward` | no force push; history is not rewritten |
+| `pull_request` | every change lands through a pull request |
+| `required_status_checks` | `Gate`, `DCO` and `Build image / Build and verify image` must pass, against a branch that is up to date with `main` |
+
+The ruleset has **no bypass actors**, so nobody — including a maintainer — can
+push to `main` directly or skip a required check. Emergency changes therefore go
+through a pull request like any other.
 
 If a push to GHCR fails with a permissions error, the package namespace needs to
 allow the repository to write: *Settings → Actions → General → Workflow
