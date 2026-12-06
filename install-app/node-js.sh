@@ -31,6 +31,24 @@ curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bas
 nvm install 24
 nvm alias default 24
 
+# nvm only wires PATH from ~/.bashrc, and that file returns early for every
+# non-interactive shell. Without the links below `docker run image node` and
+# anything that execs node directly (ENTRYPOINT scripts, systemd units, ssh
+# one-liners) would not find it, while an interactive shell would — the kind of
+# difference that only shows up in production. Link the binaries into
+# /usr/local/bin, which is on PATH for every shell and for exec form.
+node_bin_dir=$(dirname "$(nvm which node)")
+for tool in node npm npx corepack; do
+    if [ -x "$node_bin_dir/$tool" ]; then
+        ln -sf "$node_bin_dir/$tool" "/usr/local/bin/$tool"
+    fi
+done
+
 # check
 node --version
 npm --version
+
+# Also prove the links resolve without nvm on PATH, which is how a container
+# command actually runs.
+env -u NVM_DIR PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    node --version
