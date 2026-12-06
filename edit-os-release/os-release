@@ -1,10 +1,10 @@
 # zhenTo (docker). NAME/PRETTY_NAME carry the branding; ID stays "ubuntu"
 # because installers dispatch on ID alone and never consult ID_LIKE.
 # The codenames must track the FROM tag (ubuntu:26.04 is "resolute").
-PRETTY_NAME="zhenTo 0.1.0(docker)"
+PRETTY_NAME="zhenTo 0.1.1(docker)"
 NAME="zhenTo"
-VERSION="0.1.0 (docker)"
-VERSION_ID="0.1.0"
+VERSION="0.1.1 (docker)"
+VERSION_ID="0.1.1"
 ID=ubuntu
 ID_LIKE="ubuntu debian"
 VERSION_CODENAME="resolute"
