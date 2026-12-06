@@ -295,7 +295,8 @@ jobs:
           - zhenTo branding in \`/etc/os-release\`, \`/etc/issue\`, \`/etc/issue.net\`
           - [ZGS](https://apt.zitzhen.cn) registered as an apt source, key included
           - Preinstalled: \`curl\`, \`cargo\`, Node.js 24 (via nvm, linked into
-            \`/usr/local/bin\`)
+            \`/usr/local/bin\`), Python 3 (\`python3\`/\`python\`, pip, venv; pip may
+            install into the system environment)
 
           ## Verify what you downloaded
 

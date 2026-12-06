@@ -48,6 +48,35 @@ identity fields must keep saying Ubuntu:
 `scripts/check-branding.sh` enforces all of this, and
 `scripts/image-smoke-test.sh` asserts the same fields in the built image.
 
+## Preinstalled applications
+
+Each file in `install-app/` installs one thing, and `run.sh` executes every one
+of them. Adding an application means adding a script there; nothing else needs
+to be registered.
+
+| Script | Installs |
+|---|---|
+| `curl.sh` | `curl` |
+| `cargo.sh` | Rust toolchain (`cargo`, `rustc`) |
+| `node-js.sh` | Node.js 24 via nvm, linked into `/usr/local/bin` |
+| `python.sh` | `python3` and `python`, `pip`, `venv` |
+
+### Python and PEP 668
+
+Ubuntu marks its Python as externally managed (PEP 668), which makes pip refuse
+any install outside a virtual environment. `python.sh` removes that marker, so
+`pip install` works directly against the system environment.
+
+The trade-off is deliberate: the guard protects a long-lived system from pip
+fighting dpkg, while this image exists to run code users install, and a
+container can simply be rebuilt. `python3 -m venv` still works for anyone who
+wants isolation, and `scripts/image-smoke-test.sh` asserts both the lifted
+restriction and a working `venv`.
+
+Note that `python.sh` keeps apt's recommended packages, unlike the other
+installers. For Python those recommends carry `python3-dev` and the C headers,
+which is what lets pip build extensions with a C part.
+
 ## CI gate
 
 `scripts/check.sh` is the gate, and CI runs exactly the same thing

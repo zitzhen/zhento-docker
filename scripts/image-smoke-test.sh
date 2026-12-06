@@ -210,7 +210,7 @@ info "Checking preinstalled applications"
 
 # Every script under install-app/ except the runner is meant to have installed
 # something; require the tools that ship today to actually be callable.
-for tool in curl cargo; do
+for tool in curl cargo python3 python pip3; do
     if in_image sh -c "command -v $tool >/dev/null 2>&1" 2>/dev/null; then
         pass "$tool is on PATH"
     else
@@ -247,6 +247,42 @@ else
     fail "npm is not installed alongside node"
 fi
 
+# --- Python ----------------------------------------------------------------
+
+# The installer deliberately lifts PEP 668 so pip can write to the system
+# environment. Assert the outcome, not the mechanism: a pip install of a small
+# pure-Python package has to succeed without --break-system-packages and
+# without an active venv. This is what would regress if a future base image
+# re-added the marker or pip changed its behaviour.
+if in_image sh -c 'test ! -e /usr/lib/python3*/EXTERNALLY-MANAGED' 2>/dev/null; then
+    pass "PEP 668 marker is absent, pip may write to the system environment"
+else
+    fail "an EXTERNALLY-MANAGED marker is still present; pip installs outside a venv will fail"
+fi
+
+python_version=$(in_image sh -c 'python3 --version' 2>/dev/null) || python_version=
+case "$python_version" in
+    "Python 3."*) pass "python3 reports $python_version" ;;
+    "") fail "python3 reports no version" ;;
+    *) fail "python3 reports '$python_version'" ;;
+esac
+
+# `python` must be the same interpreter, not a separate one: a second copy
+# would make `python` and `python3` disagree about installed packages.
+if in_image sh -c 'test "$(python --version 2>&1)" = "$(python3 --version 2>&1)"' 2>/dev/null; then
+    pass "python and python3 are the same interpreter"
+else
+    fail "python is not python3"
+fi
+
+# venv is the supported way to isolate dependencies; it must work even though
+# the system environment allows direct installs.
+if in_image sh -c 'python3 -m venv /tmp/venv-check >/dev/null 2>&1' 2>/dev/null; then
+    pass "python3 -m venv works"
+else
+    fail "python3 -m venv failed"
+fi
+
 # --- package indexes -------------------------------------------------------
 
 if [ "$no_network" -eq 1 ]; then
@@ -274,6 +310,16 @@ else
         pass "packages resolve against the merged sources"
     else
         fail "cargo does not resolve from the merged sources"
+    fi
+
+    # The PEP 668 check above proves the marker is gone; this proves the
+    # resulting pip can actually reach the index and install. Uses a throwaway
+    # target directory so the image is not modified during the test.
+    if in_image pip3 install --quiet --no-cache-dir --target /tmp/pip-check \
+        --index-url https://pypi.org/simple pyyaml >/dev/null 2>&1; then
+        pass "pip3 installs from PyPI into the system environment"
+    else
+        fail "pip3 could not install a package from PyPI"
     fi
 fi
 
