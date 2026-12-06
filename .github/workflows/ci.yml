@@ -12,9 +12,21 @@ name: CI
 #
 # Nothing here pushes any image, so a pull request from a fork works without
 # secrets.
+#
+# This also runs on a push to main, and that is the only thing a push to main
+# does: verify that the merged tree still builds. Publishing is deliberate and
+# lives in cibuild.yml, which is triggered by a version tag or by hand — never
+# by a merge.
+#
+# The DCO job is skipped there: after a squash merge the commits on main are
+# written by GitHub, and the pull request's sign-off was already checked before
+# the merge.
 
 on:
   pull_request:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -73,6 +85,13 @@ jobs:
     name: DCO
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+
+    # Only a pull request has an author to sign off, and only a pull request
+    # gives a well-defined range to check. A push to main is the result of a
+    # merge whose commits were already checked here, and a squash merge rewrites
+    # them under GitHub's identity, so re-checking would report every merge as
+    # unsigned.
+    if: github.event_name == 'pull_request'
 
     # Its own job so a missing sign-off is reported as one clear check rather
     # than buried in the gate's linter output. It is also the only check that
