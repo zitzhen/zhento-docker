@@ -92,6 +92,7 @@ which is what lets pip build extensions with a C part.
 | secret scanning | `gitleaks` |
 | branding and tag agreement | `scripts/check-branding.sh` |
 | script unit tests | `tests/run.sh` |
+| DCO sign-off (`DCO_RANGE` set, as in CI) | `scripts/check-dco.sh` |
 
 Without `--strict`, a missing tool is a warning rather than a failure, so the
 gate is usable from a plain checkout; CI installs every tool at a pinned version
@@ -103,11 +104,43 @@ ZGS keyring exists and the source verifies, and the preinstalled tools are on
 `PATH` — including Node.js from a non-login shell, which nvm alone does not
 provide.
 
+### DCO sign-off
+
+Every commit in a pull request must carry
+
+```
+Signed-off-by: Your Name <you@example.com>
+```
+
+matching the commit's author. That is the [Developer Certificate of
+Origin](https://developercertificate.org/): the trailer is the author's
+statement that they have the right to contribute the change. Git writes it for
+you with `git commit -s`; `git rebase --signoff <base>` adds it to commits
+already made.
+
+`scripts/check-dco.sh` verifies this and runs as its own `DCO` job in CI. The
+check reads trailers through git's own parser rather than grepping the message,
+so a `Signed-off-by:` mentioned in prose is not accepted as a signature, and a
+signature naming anyone other than the author is rejected.
+
+The scope is the commits a pull request **adds** (`<merge-base>..HEAD`), never
+the whole history: several commits that predate this policy carry no trailer,
+and rewriting published history to add one is not worth doing. Merge commits are
+exempt. Run it locally against any range:
+
+```bash
+sh scripts/check-dco.sh origin/main..HEAD
+```
+
+Setting `DCO_RANGE` makes `scripts/check.sh` run the same check as part of the
+gate; without it the gate skips DCO, because a plain local run has no meaningful
+base to compare against.
+
 ## CIBuild and the release mirror
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | pull request | gate + build + smoke test, nothing pushed |
+| [`ci.yml`](.github/workflows/ci.yml) | pull request | gate + DCO + build + smoke test, nothing pushed |
 | [`cibuild.yml`](.github/workflows/cibuild.yml) | push to `main`, `v*` tag, manual | build, push to GHCR, publish a **draft** release |
 | [`release-mirror.yml`](.github/workflows/release-mirror.yml) | release `published` | retag the released digest as `latest`, `X`, `X.Y` |
 
