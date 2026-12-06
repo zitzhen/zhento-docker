@@ -210,13 +210,30 @@ info "Checking preinstalled applications"
 
 # Every script under install-app/ except the runner is meant to have installed
 # something; require the tools that ship today to actually be callable.
-for tool in curl cargo git python3 python pip3; do
+for tool in curl cargo git python3 python pip3 unzip; do
     if in_image sh -c "command -v $tool >/dev/null 2>&1" 2>/dev/null; then
         pass "$tool is on PATH"
     else
         fail "$tool is not installed"
     fi
 done
+
+# `unzip` being on PATH is not the same as the image being able to open a .zip,
+# and the point of preinstalling it is the latter. A tiny archive is built and
+# extracted inside the image, so this needs no network and no fixture.
+if in_image sh -c '
+    d=$(mktemp -d) || exit 1
+    cd "$d" || exit 1
+    printf "hello\n" > payload.txt
+    python3 -c "import zipfile; z = zipfile.ZipFile(\"t.zip\", \"w\"); z.write(\"payload.txt\"); z.close()" || exit 1
+    rm payload.txt
+    unzip -q t.zip || exit 1
+    test "$(cat payload.txt)" = hello
+' >/dev/null 2>&1; then
+    pass "unzip can extract a .zip archive"
+else
+    fail "unzip cannot extract a .zip archive"
+fi
 
 # Node.js comes from nvm, which only wires PATH from ~/.bashrc. That file
 # returns early for non-interactive shells, so assert the mode a
