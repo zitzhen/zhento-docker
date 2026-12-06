@@ -1,0 +1,79 @@
+name: CI
+
+# The merge gate. Everything here must pass before a change can land.
+#
+# Two jobs, deliberately split:
+#   gate   — static checks in tens of seconds, no Docker, no network beyond the
+#            pinned linter downloads. This is the required check to protect.
+#   image  — a real build plus scripts/image-smoke-test.sh, because "the
+#            Dockerfile exits 0" is not evidence that the image is correct.
+#
+# The image job does not push anything, so a pull request from a fork works
+# without secrets.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to the same PR supersedes the old run; the results of a
+  # superseded commit are not interesting.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history for gitleaks, which scans commits rather than a
+          # snapshot, and for the tag-agreement check on a tag push.
+          fetch-depth: 0
+
+      - name: Install pinned linters
+        uses: ./.github/actions/install-linters
+
+      - name: Run the repository gate
+        env:
+          # read by scripts/check.sh to decide whether to enforce tag agreement
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: sh scripts/check.sh --strict
+
+      - name: Record which linters produced the verdict
+        # No artifact is uploaded: the gate is fast because it keeps nothing.
+        # This only writes the tool versions into the run summary, so a result
+        # can be reproduced with the same linters.
+        shell: bash
+        run: |
+          {
+            echo "### Gate"
+            echo ""
+            echo "Ran \`scripts/check.sh --strict\` at \`${GITHUB_SHA}\`."
+            echo ""
+            echo "| Tool | Version |"
+            echo "|---|---|"
+            echo "| shellcheck | $(shellcheck --version | sed -n 's/^version: //p') |"
+            echo "| shfmt | $(shfmt --version) |"
+            echo "| actionlint | $(actionlint --version | head -n1) |"
+            echo "| hadolint | $(hadolint --version) |"
+            echo "| gitleaks | $(gitleaks version) |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  image:
+    name: Build image
+    needs: gate
+    uses: ./.github/workflows/build-image.yml
+    # No packages: write here on purpose: this job never pushes, so a pull
+    # request from a fork can run the full validate build with no secrets.
+    permissions:
+      contents: read
+    with:
+      push: false

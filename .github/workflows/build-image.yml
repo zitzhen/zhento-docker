@@ -1,0 +1,209 @@
+name: Build image
+
+# Reusable image build: build the image, prove it is the image this repository
+# describes, and optionally publish it to GHCR. Called by ci.yml (validate only)
+# and cibuild.yml (which then turns the pushed image into release assets).
+#
+# The design point worth keeping: the image is built once and identified by its
+# digest from then on. Promotion into a release is a retag of that digest, never
+# a rebuild, so the bytes in the release are exactly the bytes that passed
+# scripts/image-smoke-test.sh.
+
+on:
+  workflow_call:
+    inputs:
+      push:
+        description: Push the built image to GHCR
+        required: false
+        type: boolean
+        default: false
+      version:
+        description: Version to build and assert (defaults to VERSION_ID)
+        required: false
+        type: string
+        default: ""
+    outputs:
+      digest:
+        description: sha256 digest of the built image
+        value: ${{ jobs.build.outputs.digest }}
+      version:
+        description: Version the image was built and verified as
+        value: ${{ jobs.build.outputs.version }}
+      reference:
+        description: Fully qualified image reference without a tag
+        value: ${{ jobs.build.outputs.reference }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.meta.outputs.version }}
+      reference: ${{ steps.meta.outputs.reference }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve version and image name
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          version="$INPUT_VERSION"
+          if [[ -z "$version" ]]; then
+            version="$(sh scripts/version.sh)"
+          fi
+
+          # A version that is not X.Y.Z would produce tags nobody can predict,
+          # and the branding check already rejects such a tree; assert it here
+          # too so this workflow can also be called with an explicit version.
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error title=Invalid version::$version is not X.Y.Z"
+            exit 1
+          fi
+
+          # GHCR paths must be lower-case and the owner is not guaranteed to be.
+          reference="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          {
+            echo "version=$version"
+            echo "reference=$reference"
+          } >>"$GITHUB_OUTPUT"
+
+          {
+            echo "### zhenTo docker image ${version}"
+            echo ""
+            echo "- image: \`${reference}\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        # Only needed to push. A pull request from a fork has no write token for
+        # the base repository, so skipping the login keeps that path working.
+        if: inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          # amd64 only: add-zgs-source/add-zgs-source.sh declares
+          # "Architectures: amd64" and ZGS publishes no other index, so an arm64
+          # build would install nothing from it.
+          platforms: linux/amd64
+          push: ${{ inputs.push }}
+          load: ${{ !inputs.push }}
+          # The sha tag always exists, which is what makes the digest/verify
+          # hand-off below deterministic.
+          tags: |
+            ${{ steps.meta.outputs.reference }}:sha-${{ github.sha }}
+            ${{ steps.meta.outputs.reference }}:${{ steps.meta.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=zhenTo (docker)
+            org.opencontainers.image.description=zhenToOS image: branded Ubuntu with ZGS and preinstalled applications
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          # Attestations can only be attached to a pushed manifest, so they are
+          # tied to the push path; a local validate build skips them.
+          provenance: ${{ inputs.push }}
+          sbom: ${{ inputs.push }}
+
+      - name: Make the built image available for verification
+        shell: bash
+        env:
+          PUSHED: ${{ inputs.push }}
+          REFERENCE: ${{ steps.meta.outputs.reference }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$PUSHED" == "true" ]]; then
+            # Pull the digest back out of the registry: this both provides the
+            # local copy and proves the push actually landed.
+            docker pull "${REFERENCE}@${DIGEST}" >/dev/null
+            docker tag "${REFERENCE}@${DIGEST}" zhento:verify
+          else
+            # A load: build names the image with the tags above and keeps it
+            # local, so the sha tag is already present.
+            docker tag "${REFERENCE}:sha-${GITHUB_SHA}" zhento:verify
+          fi
+
+          docker image inspect zhento:verify >/dev/null
+
+      - name: Verify the image
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          sh scripts/image-smoke-test.sh zhento:verify --expect-version "$VERSION"
+
+      - name: Record the verified digest
+        shell: bash
+        env:
+          PUSHED: ${{ inputs.push }}
+          REFERENCE: ${{ steps.meta.outputs.reference }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+
+          # The digest identifies the bytes that were tested. Everything
+          # downstream keys off it, so refuse to continue without it.
+          if [[ -z "$DIGEST" || "$DIGEST" != sha256:* ]]; then
+            echo "::error title=No digest::Buildx did not report an image digest"
+            exit 1
+          fi
+
+          # After a push, the local copy came from `docker pull <ref>@<digest>`,
+          # so RepoDigests records the manifest digest. Compare against that
+          # rather than .Id: .Id is the config digest, which is a different
+          # value and would make this check fail on a perfectly good image.
+          if [[ "$PUSHED" == "true" ]]; then
+            repo_digests="$(docker image inspect zhento:verify \
+              --format '{{join .RepoDigests "\n"}}')"
+
+            if ! printf '%s\n' "$repo_digests" | grep -qxF "${REFERENCE}@${DIGEST}"; then
+              echo "::error title=Digest mismatch::zhento:verify is not ${REFERENCE}@${DIGEST}"
+              echo "repo digests were:" >&2
+              printf '%s\n' "$repo_digests" >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "### Verified image"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Image | \`${REFERENCE}\` |"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Pushed | ${PUSHED} |"
+          } >>"$GITHUB_STEP_SUMMARY"
