@@ -109,8 +109,12 @@ make_repo() {
     cat >"$dir/edit-os-release/os-release" <<EOF
 PRETTY_NAME="zhenTo ${ver}(docker)"
 NAME="zhenTo"
+VERSION="${ver} (docker)"
 VERSION_ID="${ver}"
+ID=ubuntu
 ID_LIKE="ubuntu debian"
+VERSION_CODENAME="resolute"
+UBUNTU_CODENAME="resolute"
 EOF
 
     printf 'zhenTo(docker) \\n \\l\n' >"$dir/edit-etc-issue/issue"
@@ -209,6 +213,24 @@ sed -i 's/^ID_LIKE=.*/ID_LIKE=ubuntu debian/' \
     "$repo_idlike/edit-os-release/os-release"
 expect_failure "rejects an unquoted ID_LIKE" \
     env REPO_ROOT="$repo_idlike" sh "$REPO/scripts/check-branding.sh"
+
+# Third-party installers dispatch on ID alone, so a branded ID would make the
+# image unusable with them even though everything else looks correct.
+repo_id=$(make_repo 1.2.3)
+sed -i 's/^ID=.*/ID=zhenTo/' "$repo_id/edit-os-release/os-release"
+expect_failure "rejects a branded ID that installers cannot dispatch on" \
+    env REPO_ROOT="$repo_id" sh "$REPO/scripts/check-branding.sh"
+
+repo_noid=$(make_repo 1.2.3)
+sed -i '/^ID=/d' "$repo_noid/edit-os-release/os-release"
+expect_failure "rejects a missing ID" \
+    env REPO_ROOT="$repo_noid" sh "$REPO/scripts/check-branding.sh"
+
+# A missing codename makes installers that build a repository URL from it fail.
+repo_nocodename=$(make_repo 1.2.3)
+sed -i '/^VERSION_CODENAME=/d' "$repo_nocodename/edit-os-release/os-release"
+expect_failure "rejects a missing VERSION_CODENAME" \
+    env REPO_ROOT="$repo_nocodename" sh "$REPO/scripts/check-branding.sh"
 
 # CRLF in a banner file is invisible until someone logs in.
 repo_crlf=$(make_repo 1.2.3)

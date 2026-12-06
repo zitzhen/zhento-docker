@@ -115,7 +115,10 @@ if [ -z "$os_release" ]; then
     fail "/etc/os-release is missing"
 else
     field() {
-        printf '%s\n' "$os_release" | sed -n "s/^$1=\"\\(.*\\)\"\$/\\1/p" | head -n 1
+        # Quotes are optional on the value: os-release allows ID=ubuntu as well
+        # as NAME="zhenTo", and both forms have to be readable here.
+        printf '%s\n' "$os_release" |
+            sed -n "s/^$1=\"\{0,1\}\(.*[^\"]\)\"\{0,1\}\$/\1/p" | head -n 1
     }
 
     expect_equal "os-release NAME" "zhenTo" "$(field NAME)"
@@ -137,6 +140,18 @@ else
     else
         fail "/etc/os-release cannot be sourced (unquoted value?)"
     fi
+
+    expect_equal "os-release ID" "ubuntu" "$(field ID)"
+    expect_equal "os-release VERSION" "$expect_version (docker)" "$(field VERSION)"
+
+    for field_name in VERSION_CODENAME UBUNTU_CODENAME; do
+        codename=$(field "$field_name")
+        if [ -n "$codename" ]; then
+            pass "os-release $field_name is '$codename'"
+        else
+            fail "os-release $field_name is missing"
+        fi
+    done
 fi
 
 # The shipped issue files must be the exact bytes in the repository: a stray

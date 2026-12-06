@@ -33,6 +33,21 @@ A tag that disagrees with `VERSION_ID` fails the build, and CIBuild refuses to
 touch a release for a version that is already published — bump the version
 instead of re-releasing one.
 
+### Identity fields
+
+`os-release` is copied over the base image's file verbatim, so every field it
+does not list disappears. Only `NAME` and `PRETTY_NAME` carry the branding; the
+identity fields must keep saying Ubuntu:
+
+| Field | Value | Why it must not be branded |
+|---|---|---|
+| `ID` | `ubuntu` | Installer scripts (`get.docker.com`, NodeSource, ...) dispatch on `ID` alone and never consult `ID_LIKE`. Any other value makes them report "unsupported distribution" and abort. |
+| `VERSION` | `<VERSION_ID> (docker)` | Shown by tooling that prefers `VERSION` over `VERSION_ID`; it must follow `VERSION_ID`. |
+| `VERSION_CODENAME`, `UBUNTU_CODENAME` | base image codename (`resolute` for `ubuntu:26.04`) | Used to build repository URLs. A renamed codename produces a URL that does not exist, which is worse than no codename. It must therefore be updated with the `FROM` tag. |
+
+`scripts/check-branding.sh` enforces all of this, and
+`scripts/image-smoke-test.sh` asserts the same fields in the built image.
+
 ## CI gate
 
 `scripts/check.sh` is the gate, and CI runs exactly the same thing
