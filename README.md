@@ -155,6 +155,28 @@ Setting `DCO_RANGE` makes `scripts/check.sh` run the same check as part of the
 gate; without it the gate skips DCO, because a plain local run has no meaningful
 base to compare against.
 
+#### Adding the sign-off automatically
+
+A `commit-msg` hook in [`.githooks/`](.githooks/commit-msg) writes the trailer
+for you. Enable it once per clone:
+
+```bash
+sh scripts/install-hooks.sh     # git config core.hooksPath .githooks
+```
+
+`core.hooksPath` is local configuration — a clone or a fetch does not carry it,
+so every checkout opts in once. `sh scripts/install-hooks.sh --off` restores
+git's default.
+
+The hook adds a sign-off when the message has none, does nothing when it already
+matches the author, and **refuses the commit** when the only sign-off names
+somebody else. Appending a second line in that case would produce a commit that
+looks co-signed while `scripts/check-dco.sh` rejects it anyway, so the failure is
+surfaced while the message is still editable instead of minutes later in CI.
+
+Hooks are local and `git commit --no-verify` bypasses them, which is why CI
+enforces the same rule regardless — the hook is a convenience, not the check.
+
 ## CIBuild and the release mirror
 
 | Workflow | Trigger | Does |

@@ -72,8 +72,13 @@ need() {
 }
 
 # Files this repository actually ships as shell scripts.
+#
+# `.githooks/*` is included explicitly: git requires hooks to have fixed,
+# extension-less names (commit-msg, pre-commit, ...), so they never match *.sh
+# and would otherwise escape every shell check below despite being shell code.
 shell_files() {
     git ls-files '*.sh'
+    git ls-files '.githooks/*'
 }
 
 # --- shell syntax ----------------------------------------------------------

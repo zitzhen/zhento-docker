@@ -534,6 +534,74 @@ else
     not_ok "the DCO job is not limited to pull requests"
 fi
 
+# --- commit-msg hook -------------------------------------------------------
+
+echo "commit-msg hook"
+
+hook="$REPO/.githooks/commit-msg"
+
+if [ -f "$hook" ]; then
+    ok "the commit-msg hook is present"
+else
+    not_ok "the commit-msg hook is missing"
+fi
+
+if [ -x "$hook" ]; then
+    ok "the commit-msg hook is executable"
+else
+    not_ok "the commit-msg hook is not executable"
+fi
+
+# The hook is useless if nothing points git at it; the installer is the one
+# documented way to enable it.
+if [ -f "$REPO/scripts/install-hooks.sh" ]; then
+    ok "an installer exists for the hooks"
+else
+    not_ok "scripts/install-hooks.sh is missing"
+fi
+
+# Behaviour, in a throwaway repository with its own identity and no signing.
+hook_repo=$(fixture)
+(
+    cd "$hook_repo" || exit 1
+    git init -q .
+    git config user.name "Hook Tester"
+    git config user.email "hook@example.com"
+    git config commit.gpgsign false
+    cp -r "$REPO/.githooks" .
+    git config core.hooksPath .githooks
+) >/dev/null 2>&1 || not_ok "could not create the hook fixture repository"
+
+expect_success "the hook adds a sign-off to a plain commit" \
+    sh -c "cd '$hook_repo' && git commit -q --allow-empty -m plain && \
+        git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' | \
+        grep -q 'Hook Tester <hook@example.com>'"
+
+# A second commit must not accumulate duplicates.
+expect_success "the hook does not duplicate an existing sign-off" \
+    sh -c "cd '$hook_repo' && git commit -q --allow-empty -s -m signed && \
+        test \"\$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' | grep -c .)\" -eq 1"
+
+# The case the hook exists to refuse: a sign-off naming someone else.
+expect_failure "the hook rejects a sign-off that does not match the author" \
+    sh -c "cd '$hook_repo' && git commit -q --allow-empty -m 'wrong signer
+
+Signed-off-by: Someone Else <other@example.com>'"
+
+if [ "$(cd "$hook_repo" && git log -1 --format='%s')" = "signed" ]; then
+    ok "the rejected commit was not created"
+else
+    not_ok "the rejected commit was created anyway"
+fi
+
+# The whole point: what the hook writes has to satisfy the CI check, or local
+# commits would pass and then fail in CI.
+if [ -n "$(cd "$hook_repo" && git rev-list --no-merges HEAD)" ]; then
+    expect_success "commits produced through the hook pass check-dco.sh" \
+        env REPO_ROOT="$hook_repo" sh "$REPO/scripts/check-dco.sh" \
+        "$(cd "$hook_repo" && git rev-list --max-parents=0 HEAD)..HEAD"
+fi
+
 # --- summary ---------------------------------------------------------------
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
