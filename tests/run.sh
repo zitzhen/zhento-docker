@@ -347,6 +347,56 @@ else
     not_ok "Dockerfile runs the install-app runner"
 fi
 
+# --- reusable workflow permissions -----------------------------------------
+
+echo "reusable workflow permissions"
+
+# A called workflow may only keep or downgrade what its caller grants. When it
+# declares a scope no caller grants, GitHub rejects the whole run at startup
+# with `startup_failure` and no job is ever created -- the failure this test
+# exists to prevent, because it looks like the change under test broke CI.
+#
+# The check is deliberately simple: for the reusable workflow, every scope it
+# declares must also be granted by every workflow that calls it. That is the
+# condition that made the run start at all.
+reusable="$REPO/.github/workflows/build-image.yml"
+callers=$(grep -l 'uses: \./\.github/workflows/build-image.yml' \
+    "$REPO"/.github/workflows/*.yml 2>/dev/null)
+
+if [ -n "$callers" ]; then
+    ok "found callers of the reusable workflow"
+
+    # Scopes the reusable workflow itself declares (top level and job level).
+    declared=$(grep -oE '^[[:space:]]+(packages|contents|actions|checks|id-token|issues|pull-requests|statuses|attestations):[[:space:]]*(read|write)' \
+        "$reusable" 2>/dev/null |
+        sed -E 's/^[[:space:]]+//' | sort -u)
+
+    if [ -z "$declared" ]; then
+        ok "the reusable workflow declares no permissions of its own"
+    fi
+
+    for caller in $callers; do
+        name=$(basename "$caller")
+        granted=$(grep -oE '^[[:space:]]+(packages|contents|actions|checks|id-token|issues|pull-requests|statuses|attestations):[[:space:]]*(read|write)' \
+            "$caller" 2>/dev/null |
+            sed -E 's/^[[:space:]]+//' | sort -u)
+
+        # Every scope declared by the called workflow must appear in the caller.
+        missing=$(printf '%s\n' "$declared" | while IFS= read -r scope; do
+            [ -n "$scope" ] || continue
+            printf '%s\n' "$granted" | grep -qxF "$scope" || printf '%s\n' "$scope"
+        done)
+
+        if [ -z "$missing" ]; then
+            ok "$name grants every scope build-image.yml declares"
+        else
+            not_ok "$name does not grant $(printf '%s' "$missing" | tr '\n' ' ')(the called workflow would fail at startup)"
+        fi
+    done
+else
+    not_ok "no caller of build-image.yml was found"
+fi
+
 # --- summary ---------------------------------------------------------------
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
