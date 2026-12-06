@@ -88,6 +88,30 @@ else
     fail "edit-os-release/os-release cannot be sourced"
 fi
 
+# --- identity fields third-party installers read ----------------------------
+
+# Installer scripts (get.docker.com, NodeSource, rustup, ...) dispatch on $ID
+# alone; none of them consult ID_LIKE. An empty or branded ID makes them report
+# "unsupported distribution" and abort, so pin the value this image needs.
+id_value=$(sed -n 's/^ID=\(.*\)$/\1/p' "$os_release" | tr -d '"')
+if [ "$id_value" = "ubuntu" ]; then
+    pass "ID is ubuntu (installers dispatch on ID, not ID_LIKE)"
+else
+    fail "ID is '${id_value:-<unset>}', expected 'ubuntu' (third-party installers would reject the image)"
+fi
+
+# A codename that disagrees with the FROM tag makes installers build a
+# repository URL that does not exist. Both spellings are read in the wild.
+for field in VERSION_CODENAME UBUNTU_CODENAME; do
+    value=$(sed -n "s/^$field=\(.*\)\$/\1/p" "$os_release" | tr -d '"')
+
+    if [ -n "$value" ]; then
+        pass "$field is '$value'"
+    else
+        fail "$field is missing or empty; installers that need a codename cannot proceed"
+    fi
+done
+
 # --- shipped files ---------------------------------------------------------
 
 for name in issue issue.net; do
