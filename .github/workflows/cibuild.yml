@@ -1,11 +1,16 @@
 name: CIBuild
 
-# Build the image and publish it to a draft release automatically.
+# Build the image and publish it to a draft release.
 #
 # Triggers:
-#   push to main      refresh the draft release for the current VERSION_ID
 #   push of a v* tag  draft the release for that tag (tag must match VERSION_ID)
 #   workflow_dispatch build a specific version, optionally publishing it
+#
+# Notably absent: a push to main. Merging verifies that the tree still builds
+# (ci.yml runs on main for exactly that), but it must not push an image or
+# create a release. Publishing is a deliberate act with its own trigger, and
+# tying it to every merge meant `:<VERSION_ID>` was re-pushed on each merge,
+# so a version tag stopped identifying one immutable set of bytes.
 #
 # The draft is disposable by design: it is rebuilt and its assets are replaced
 # on every run. Publishing is a separate, deliberate act — and once a release is
@@ -17,8 +22,6 @@ name: CIBuild
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
   workflow_dispatch:

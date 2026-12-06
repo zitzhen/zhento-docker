@@ -501,6 +501,39 @@ else
     not_ok "the gate does not gate the DCO check on DCO_RANGE"
 fi
 
+# --- merging must not publish ----------------------------------------------
+
+echo "publishing is not triggered by a merge"
+
+# The whole point of the split: CIBuild pushes an image and creates a release,
+# so it must never run because something landed on main. It ran that way once
+# and left :<VERSION_ID> pointing at nine different images.
+cibuild="$REPO/.github/workflows/cibuild.yml"
+
+if grep -qE '^  push:' "$cibuild" 2>/dev/null &&
+    grep -qE '^      - main$' "$cibuild" 2>/dev/null; then
+    not_ok "cibuild.yml still triggers on a branch push"
+else
+    ok "cibuild.yml does not trigger on a branch push"
+fi
+
+# ci.yml has to cover main, otherwise a merge is validated only by the pull
+# request that preceded it.
+if grep -qE '^  push:' "$REPO/.github/workflows/ci.yml" 2>/dev/null &&
+    grep -qE '^      - main$' "$REPO/.github/workflows/ci.yml" 2>/dev/null; then
+    ok "ci.yml verifies a push to main"
+else
+    not_ok "ci.yml does not run on a push to main; merges would go unverified"
+fi
+
+# The DCO job cannot run on a push: a squash merge rewrites the commit under
+# GitHub's identity, so every merge would be reported as unsigned.
+if grep -qF "if: github.event_name == 'pull_request'" "$REPO/.github/workflows/ci.yml" 2>/dev/null; then
+    ok "the DCO job is limited to pull requests"
+else
+    not_ok "the DCO job is not limited to pull requests"
+fi
+
 # --- summary ---------------------------------------------------------------
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"

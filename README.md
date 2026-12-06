@@ -33,13 +33,12 @@ A tag that disagrees with `VERSION_ID` fails the build, and CIBuild refuses to
 touch a release for a version that is already published — bump the version
 instead of re-releasing one.
 
-Note what that means for a version that is *not* yet published. CIBuild runs on
-every push to `main` and always pushes `:<VERSION_ID>`, so while a version is
-still a draft, each merge moves that registry tag to freshly built bytes. The
-draft's assets and digest follow the latest build, and `:0.1.0` no longer
-identifies one immutable set of bytes. Pinning by digest (`@sha256:…`) stays
-correct; pinning by version tag does not until the release is published and the
-version is bumped. Bump `VERSION_ID` before publishing rather than after.
+Merging does not publish. A push to `main` only verifies that the tree still
+builds; CIBuild runs on a `v*` tag or by hand, so `:<VERSION_ID>` enters the
+registry once, at the moment it is released, and keeps identifying the same
+bytes afterwards. Earlier versions of this pipeline rebuilt and re-pushed the
+version tag on every merge, which left `:0.1.0` pointing at nine different
+images; that is what the split is there to prevent.
 
 ### Identity fields
 
@@ -160,9 +159,15 @@ base to compare against.
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | pull request | gate + DCO + build + smoke test, nothing pushed |
-| [`cibuild.yml`](.github/workflows/cibuild.yml) | push to `main`, `v*` tag, manual | build, push to GHCR, publish a **draft** release |
+| [`ci.yml`](.github/workflows/ci.yml) | pull request, push to `main` | gate + DCO + build + smoke test, **nothing pushed** |
+| [`cibuild.yml`](.github/workflows/cibuild.yml) | `v*` tag, manual | build, push to GHCR, publish a **draft** release |
 | [`release-mirror.yml`](.github/workflows/release-mirror.yml) | release `published` | retag the released digest as `latest`, `X`, `X.Y` |
+
+A push to `main` verifies and nothing more: it builds the image and runs the
+smoke test, but pushes no image and creates no release. Publishing is a
+deliberate act — push a `vX.Y.Z` tag, or run CIBuild by hand — so a version tag
+appears once, at the moment it is released, instead of being re-pushed on every
+merge.
 
 Images go to `ghcr.io/zitzhen/zhento-docker` and are always pushed under
 `sha-<commit>` and `<version>`. The release carries the image digest, a
