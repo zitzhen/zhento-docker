@@ -1,0 +1,414 @@
+name: CIBuild
+
+# Build the image and publish it to a draft release automatically.
+#
+# Triggers:
+#   push to main      refresh the draft release for the current VERSION_ID
+#   push of a v* tag  draft the release for that tag (tag must match VERSION_ID)
+#   workflow_dispatch build a specific version, optionally publishing it
+#
+# The draft is disposable by design: it is rebuilt and its assets are replaced
+# on every run. Publishing is a separate, deliberate act — and once a release is
+# published this workflow refuses to touch it, which is the signal that
+# VERSION_ID needs bumping before the next release.
+#
+# Assets are attached to the release, and the image itself stays in GHCR so the
+# release does not have to carry a registry.
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build (empty = VERSION_ID from edit-os-release/os-release)
+        required: false
+        default: ""
+      publish:
+        description: Publish the release immediately instead of leaving it as a draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # One release build per version at a time; never cancel a half-finished one,
+  # because it may already have created the draft.
+  group: cibuild-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # zstd is used instead of gzip: the image layers are already compressed, so
+  # the only gain comes from eliminating duplicate blocks between layers, and
+  # zstd finds those much faster than xz at a comparable ratio.
+  IMAGE_ARCH: amd64
+
+jobs:
+  build:
+    name: Build and push image
+    uses: ./.github/workflows/build-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      push: true
+      version: ${{ inputs.version }}
+
+  release:
+    name: Draft release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    permissions:
+      # needed to create the draft and upload assets
+      contents: write
+      # needed to pull the image digest this job packages
+      packages: read
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Read from the build job so every step agrees on one identity.
+      VERSION: ${{ needs.build.outputs.version }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      REFERENCE: ${{ needs.build.outputs.reference }}
+      RELEASE_REPOSITORY: ${{ github.repository }}
+      PUBLISH_INPUT: ${{ inputs.publish }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve release identity
+        id: release
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ -z "${VERSION:-}" ]]; then
+            echo "::error title=No version::the build job reported no version"
+            exit 1
+          fi
+          if [[ -z "${DIGEST:-}" || "$DIGEST" != sha256:* ]]; then
+            echo "::error title=No digest::the build job reported no image digest"
+            exit 1
+          fi
+
+          tag="v${VERSION}"
+
+          # A tag push must agree with the branding; scripts/version.sh is the
+          # single definition of that agreement.
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            sh scripts/version.sh --check-tag "$GITHUB_REF_NAME"
+          fi
+          sh scripts/version.sh --check-tag "$tag"
+
+          {
+            echo "tag=$tag"
+            echo "asset_base=zhento-docker-${VERSION}-${IMAGE_ARCH}"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Refuse to overwrite a published release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # state: absent | draft | published. `gh release view` exits non-zero
+          # when there is no release, so the exit status distinguishes absent.
+          if state="$(gh release view "$TAG" --repo "$RELEASE_REPOSITORY" \
+            --json isDraft --jq 'if .isDraft then "draft" else "published" end' \
+            2>/dev/null)"; then
+            :
+          else
+            state=absent
+          fi
+
+          echo "Release $TAG is: $state"
+
+          case "$state" in
+          absent | draft)
+            # A draft is disposable; this run replaces its assets.
+            ;;
+          published)
+            echo "::error title=Version already released::${TAG} is published and releases are immutable here. Bump VERSION_ID in edit-os-release/os-release (and PRETTY_NAME with it) to build the next release."
+            exit 1
+            ;;
+          *)
+            echo "::error title=Unknown release state::'$state' for ${TAG}"
+            exit 1
+            ;;
+          esac
+
+      - name: Install compression tool
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          zstd --version
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Export the verified image
+        env:
+          ASSET_BASE: ${{ steps.release.outputs.asset_base }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p out
+
+          # Pull by digest, never by tag: the tag may already point elsewhere if
+          # this version was rebuilt, and the release must carry the bytes that
+          # were smoke-tested in the build job.
+          docker pull "${REFERENCE}@${DIGEST}"
+
+          image="${ASSET_BASE}.tar.zst"
+          docker save "${REFERENCE}@${DIGEST}" |
+            zstd -T0 -6 -q -o "out/${image}"
+
+          # Integrity-test the archive now rather than discovering a truncated
+          # upload after someone downloads it.
+          zstd -t "out/${image}"
+
+          echo "archive: $(du -h "out/${image}" | cut -f1)"
+
+      - name: Generate an SBOM for the release
+        env:
+          ASSET_BASE: ${{ steps.release.outputs.asset_base }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Buildx attached an SBOM attestation to the pushed manifest, but a
+          # release should carry a plain file too: attestations need a registry
+          # client to read.
+          #
+          # The archive is scanned instead of the local image. That needs no
+          # docker socket inside the container (which would be a privileged
+          # mount), and it describes exactly the bytes being published rather
+          # than a second copy of them. syft needs a plain tar, so it is
+          # decompressed once; the archive is ~430 MB, well within the runner's
+          # disk budget.
+          #
+          # Optional on purpose: a missing SBOM is worth a warning, not a failed
+          # release, because the image and its checksums are the deliverable.
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          # syft runs as a non-root user inside its image and writes the report
+          # itself, so the bind mount must be world-writable: a plain mktemp
+          # directory is 0700 and yields "permission denied" on the report.
+          chmod 0777 "$work"
+
+          if zstd -dc "out/${ASSET_BASE}.tar.zst" >"$work/image.tar" &&
+            chmod 0644 "$work/image.tar" &&
+            docker run --rm \
+              -v "$work:/work" \
+              ghcr.io/anchore/syft@sha256:d755e38b255045ebec12acacdb0f50b8b8781979116bbf2b9fa3bd5fb4a355af \
+              "docker-archive:/work/image.tar" \
+              -o "syft-json=/work/sbom.json" >/dev/null 2>&1 &&
+            [ -s "$work/sbom.json" ]; then
+            install -m 0644 "$work/sbom.json" "out/${ASSET_BASE}.sbom.syft.json"
+            echo "SBOM written: ${ASSET_BASE}.sbom.syft.json"
+          else
+            echo "::warning title=No SBOM::syft could not read the image archive; the release ships without one"
+          fi
+
+      - name: Write checksums and manifest
+        env:
+          ASSET_BASE: ${{ steps.release.outputs.asset_base }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Record the registry identity next to the checksums: the archive is a
+          # copy, and the digest is what the registry actually serves.
+          printf '%s\n' "$DIGEST" >"out/${ASSET_BASE}.digest"
+
+          assets=()
+          shopt -s nullglob
+          for file in out/*.tar.zst out/*.sbom.syft.json out/*.digest; do
+            assets+=("$file")
+          done
+
+          if [[ "${#assets[@]}" -eq 0 ]]; then
+            echo "::error::no assets were produced"
+            exit 1
+          fi
+
+          args=()
+          for file in "${assets[@]}"; do
+            args+=(--asset "$file")
+          done
+
+          sh scripts/release-manifest.sh \
+            --version "$VERSION" \
+            --image "${REFERENCE}:${VERSION}" \
+            --digest "$DIGEST" \
+            "${args[@]}" \
+            --dir out
+
+          cat out/SHA256SUMS
+
+      - name: Write the release notes
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          ASSET_BASE: ${{ steps.release.outputs.asset_base }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          cat >notes.md <<EOF
+          zhenTo docker image **${VERSION}**
+
+          Base: Ubuntu 26.04 · Architecture: \`${IMAGE_ARCH}\` · Commit: \`${GITHUB_SHA}\`
+
+          ## Install
+
+          \`\`\`bash
+          docker pull ${REFERENCE}:${VERSION}
+          docker run --rm -it ${REFERENCE}:${VERSION}
+          \`\`\`
+
+          To pin the exact bytes this release was verified against:
+
+          \`\`\`bash
+          docker pull ${REFERENCE}@${DIGEST}
+          \`\`\`
+
+          ## What is in the image
+
+          - zhenTo branding in \`/etc/os-release\`, \`/etc/issue\`, \`/etc/issue.net\`
+          - [ZGS](https://apt.zitzhen.cn) registered as an apt source, key included
+          - Preinstalled: \`curl\`, \`cargo\`, Node.js 24 (via nvm, linked into
+            \`/usr/local/bin\`)
+
+          ## Verify what you downloaded
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          | File | Contents |
+          |---|---|
+          | \`${ASSET_BASE}.tar.zst\` | \`docker save\` archive of the verified image |
+          | \`${ASSET_BASE}.digest\` | registry digest of the image |
+          | \`${ASSET_BASE}.sbom.syft.json\` | SBOM of the image (when produced) |
+          | \`zhento-docker-${VERSION}.json\` | machine-readable release record |
+          | \`SHA256SUMS\` | checksums of every file above |
+
+          Load the archive with:
+
+          \`\`\`bash
+          zstd -dc ${ASSET_BASE}.tar.zst | docker load
+          \`\`\`
+
+          > Built and verified by GitHub Actions from commit \`${GITHUB_SHA}\`.
+          > Review the draft before publishing it.
+          EOF
+
+      - name: Create or refresh the draft release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          PUBLISH: ${{ env.PUBLISH_INPUT }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # A manual dispatch may ask for an immediate publish; every other
+          # trigger leaves a draft for review, which is the safe default.
+          publish=false
+          if [[ "$PUBLISH" == "true" && "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            publish=true
+            echo "Publishing immediately, as requested"
+          fi
+
+          if gh release view "$TAG" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
+            echo "Updating the existing draft ${TAG}"
+            # --clobber replaces assets from a previous run of the same version.
+            gh release upload "$TAG" out/* --repo "$RELEASE_REPOSITORY" --clobber
+
+            # The existing release is known to be a draft at this point: a
+            # published one is rejected earlier. Uploading first and editing
+            # second means a publish flag is only honoured once the assets are
+            # already the new ones.
+            edit_args=(
+              --repo "$RELEASE_REPOSITORY"
+              --title "zhenTo docker ${VERSION}"
+              --notes-file notes.md
+            )
+            if [[ "$publish" == "true" ]]; then
+              edit_args+=(--draft=false)
+            fi
+            gh release edit "$TAG" "${edit_args[@]}"
+          else
+            echo "Creating ${TAG}"
+            create_args=(
+              --repo "$RELEASE_REPOSITORY"
+              --title "zhenTo docker ${VERSION}"
+              --notes-file notes.md
+              --target "$GITHUB_SHA"
+            )
+            if [[ "$publish" != "true" ]]; then
+              create_args+=(--draft)
+            fi
+            gh release create "$TAG" out/* "${create_args[@]}"
+          fi
+
+      - name: Verify the release assets
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Confirm the upload landed and the sizes match what was computed
+          # locally, so a truncated upload cannot pass silently.
+          gh release view "$TAG" --repo "$RELEASE_REPOSITORY" \
+            --json isDraft,assets \
+            --jq '.assets[] | "\(.name) \(.size)"' >uploaded.txt
+
+          cat uploaded.txt
+
+          status=0
+          for file in out/*; do
+            name="$(basename "$file")"
+            local_size="$(wc -c <"$file" | tr -d ' ')"
+            remote_size="$(awk -v n="$name" '$1 == n {print $2}' uploaded.txt)"
+
+            if [[ -z "$remote_size" ]]; then
+              echo "::error::${name} is missing from the release"
+              status=1
+            elif [[ "$remote_size" != "$local_size" ]]; then
+              echo "::error::${name} is ${remote_size} bytes remotely but ${local_size} locally"
+              status=1
+            else
+              echo "ok ${name} (${local_size} bytes)"
+            fi
+          done
+
+          [[ "$status" -eq 0 ]] || exit 1
+
+          {
+            echo "### Draft release ${TAG}"
+            echo ""
+            echo "| Asset | Bytes |"
+            echo "|---|---|"
+            awk '{printf "| `%s` | %s |\n", $1, $2}' uploaded.txt
+            echo ""
+            echo "Image: \`${REFERENCE}@${DIGEST}\`"
+          } >>"$GITHUB_STEP_SUMMARY"
