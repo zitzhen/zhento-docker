@@ -291,9 +291,41 @@ if have jq; then
         jq -r .digest "$manifest"
     expect_output "manifest lists both assets" "2" \
         jq -r '.assets | length' "$manifest"
+    # A run that did not mirror anywhere must still produce a list, not a
+    # missing key: a consumer reading .mirrors should not have to special-case
+    # the GHCR-only case.
+    expect_output "manifest has an empty mirror list by default" "[]" \
+        jq -c .mirrors "$manifest"
 else
     printf '  skip  jq not installed, not validating manifest JSON\n'
 fi
+
+# The Docker Hub copy is recorded as a mirror, not as the image: the manifest
+# has to keep saying which registry is canonical and which one holds a copy.
+mirror_dir=$(fixture)
+expect_success "records a Docker Hub mirror" \
+    sh "$REPO/scripts/release-manifest.sh" \
+    --version 1.2.3 \
+    --asset "$assetdir/zhento-docker-1.2.3-amd64.tar.zst" \
+    --image ghcr.io/zitzhen/zhento-docker:1.2.3 \
+    --mirror docker.io/oliverzhen/zhento:1.2.3 \
+    --digest sha256:deadbeef \
+    --dir "$mirror_dir"
+
+if have jq; then
+    expect_output "the mirror is listed" \
+        "docker.io/oliverzhen/zhento:1.2.3" \
+        jq -r '.mirrors[0]' "$mirror_dir/zhento-docker-1.2.3.json"
+    expect_output "the image reference is unchanged" \
+        "ghcr.io/zitzhen/zhento-docker:1.2.3" \
+        jq -r .image "$mirror_dir/zhento-docker-1.2.3.json"
+else
+    printf '  skip  jq not installed, not validating the mirror record\n'
+fi
+
+expect_failure "requires a value for --mirror" \
+    sh "$REPO/scripts/release-manifest.sh" --version 1.2.3 \
+    --asset "$assetdir/zhento-docker-1.2.3-amd64.tar.zst" --mirror
 
 # Paths with spaces must stay one asset rather than splitting into words.
 spaced=$(fixture)
@@ -329,6 +361,58 @@ if [ -f "$leftover/SHA256SUMS" ]; then
 else
     ok "a failed run leaves no SHA256SUMS"
 fi
+
+# --- docker-hub.sh ---------------------------------------------------------
+
+echo "docker-hub.sh"
+
+hub="$REPO/scripts/docker-hub.sh"
+
+# The namespace is a fact about an external account, so it is asserted rather
+# than derived: a typo here pushes a release to the wrong place (or, more
+# likely, fails at the very end of a long build).
+expect_output "names the Docker Hub repository" "docker.io/oliverzhen/zhento" \
+    sh "$hub"
+expect_output "reports the account behind DOCKER_KEY" "oliverzhen" \
+    sh "$hub" --username
+
+# Version and sha tags are what the workflows publish; both must resolve to the
+# repository above without a stray double colon or a dropped namespace.
+expect_output "builds a reference for the version tag" \
+    "docker.io/oliverzhen/zhento:0.1.1" \
+    sh "$hub" --ref 0.1.1
+expect_output "builds a reference for the sha tag" \
+    "docker.io/oliverzhen/zhento:sha-abc123" \
+    sh "$hub" --ref sha-abc123
+
+# An empty tag is what an unset workflow output expands to, and `repo:` would
+# be pushed as `repo:latest`, silently publishing over a moving tag.
+expect_failure "rejects an empty tag" sh "$hub" --ref ""
+expect_failure "rejects a tag with a slash" sh "$hub" --ref 1.2.3/bad
+expect_failure "requires a tag for --ref" sh "$hub" --ref
+expect_failure "rejects an unknown option" sh "$hub" --bogus
+expect_success "--help exits 0" sh "$hub" --help
+
+# The one that keeps the workflow and the account in sync: the login must use
+# the username this script reports, never a second hard-coded copy.
+if grep -q 'username: ${{ steps.meta.outputs.dockerhub_username }}' \
+    "$REPO/.github/workflows/build-image.yml" 2>/dev/null; then
+    ok "build-image.yml logs in with the script's username"
+else
+    not_ok "build-image.yml hard-codes a Docker Hub username"
+fi
+
+if grep -q 'username: ${{ steps.hubdest.outputs.username }}' \
+    "$REPO/.github/workflows/release-mirror.yml" 2>/dev/null; then
+    ok "release-mirror.yml logs in with the script's username"
+else
+    not_ok "release-mirror.yml hard-codes a Docker Hub username"
+fi
+
+# Digest comparison needs a registry and a working buildx, so only argument
+# handling is testable offline -- the CI gate has neither.
+expect_failure "requires two references for --same-digests" \
+    sh "$hub" --same-digests docker.io/oliverzhen/zhento:0.1.1
 
 # --- image-smoke-test.sh argument handling ---------------------------------
 
@@ -532,6 +616,80 @@ if grep -qF "if: github.event_name == 'pull_request'" "$REPO/.github/workflows/c
     ok "the DCO job is limited to pull requests"
 else
     not_ok "the DCO job is not limited to pull requests"
+fi
+
+# --- publishing to both registries ----------------------------------------
+
+echo "GHCR and Docker Hub publish the same bytes"
+
+build_wf="$REPO/.github/workflows/build-image.yml"
+cibuild_wf="$REPO/.github/workflows/cibuild.yml"
+mirror_wf="$REPO/.github/workflows/release-mirror.yml"
+
+# One build, two destinations. A second build for Docker Hub would produce a
+# different config digest and break the promise that both registries serve the
+# same image, so the Docker Hub tags have to be in the same push.
+#
+# The tag list is assembled in the meta step, because an empty output inside
+# the action's `tags:` block becomes `:sha-...`, an invalid reference. Check
+# both halves: the Docker Hub tags exist, and one push action carries them.
+if grep -qF 'dockerhub_reference}:${DIGEST}' "$build_wf" 2>/dev/null ||
+    grep -qF 'dockerhub_reference}:${version}' "$build_wf" 2>/dev/null; then
+    if grep -qF 'tags: ${{ steps.meta.outputs.tags }}' "$build_wf" 2>/dev/null &&
+        [ "$(grep -c 'uses: docker/build-push-action' "$build_wf")" -eq 1 ]; then
+        ok "build-image.yml names both registries in one push"
+    else
+        not_ok "build-image.yml does not push both registries from one build"
+    fi
+else
+    not_ok "build-image.yml never mentions the Docker Hub tags"
+fi
+
+# The digest is the release identity; publishing to Docker Hub without reading
+# the tags back would let a failed mirror look like a success.
+if grep -qF 'Prove Docker Hub serves the same bytes' "$build_wf" 2>/dev/null; then
+    ok "build-image.yml verifies the Docker Hub digest"
+else
+    not_ok "build-image.yml does not verify the Docker Hub digest"
+fi
+
+# The reusable workflow can only receive a secret that is declared, and only
+# receives it if the caller passes it.
+if grep -qE '^ +DOCKER_KEY:$' "$build_wf" 2>/dev/null; then
+    ok "build-image.yml declares the DOCKER_KEY secret"
+else
+    not_ok "build-image.yml does not declare DOCKER_KEY"
+fi
+
+if grep -qE '^ +DOCKER_KEY: \$\{\{ secrets\.DOCKER_KEY \}\}$' "$cibuild_wf" 2>/dev/null; then
+    ok "cibuild.yml passes DOCKER_KEY to the build"
+else
+    not_ok "cibuild.yml does not pass DOCKER_KEY; Docker Hub would never be pushed"
+fi
+
+# A release event can read secrets but a fork's pull request cannot; the mirror
+# workflow must therefore degrade to GHCR-only instead of failing or, worse,
+# silently doing nothing.
+if grep -qF 'Docker Hub was **not** updated' "$mirror_wf" 2>/dev/null; then
+    ok "release-mirror.yml warns when DOCKER_KEY is absent"
+else
+    not_ok "release-mirror.yml is silent about a missing DOCKER_KEY"
+fi
+
+# Both registries are read back against the released digest, which is what
+# makes "mirrored" a claim about bytes rather than about a command exiting 0.
+if grep -qF 'check "$DOCKERHUB_REFERENCE" "$tag"' "$mirror_wf" 2>/dev/null; then
+    ok "release-mirror.yml verifies the Docker Hub tags"
+else
+    not_ok "release-mirror.yml does not verify the Docker Hub tags"
+fi
+
+# The release assets must record the mirror alongside the canonical image so a
+# consumer can find both without reading the workflow.
+if grep -qF -- '--mirror' "$cibuild_wf" 2>/dev/null; then
+    ok "cibuild.yml records the Docker Hub mirror in the manifest"
+else
+    not_ok "cibuild.yml does not record the Docker Hub mirror"
 fi
 
 # --- commit-msg hook -------------------------------------------------------
