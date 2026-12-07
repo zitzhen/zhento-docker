@@ -60,6 +60,13 @@ jobs:
     with:
       push: true
       version: ${{ inputs.version }}
+    secrets:
+      # Docker Hub access token, so this run mirrors the image there as well as
+      # to GHCR. A repository without the secret still publishes to GHCR; the
+      # build job warns instead of failing, and reports an empty
+      # dockerhub_reference so the release does not claim a mirror that does
+      # not exist.
+      DOCKER_KEY: ${{ secrets.DOCKER_KEY }}
 
   release:
     name: Draft release
@@ -79,6 +86,9 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
       DIGEST: ${{ needs.build.outputs.digest }}
       REFERENCE: ${{ needs.build.outputs.reference }}
+      # Empty when the build did not mirror to Docker Hub (no DOCKER_KEY); the
+      # steps below then omit it rather than advertise a missing image.
+      DOCKERHUB_REFERENCE: ${{ needs.build.outputs.dockerhub_reference }}
       RELEASE_REPOSITORY: ${{ github.repository }}
       PUBLISH_INPUT: ${{ inputs.publish }}
 
@@ -258,10 +268,18 @@ jobs:
             args+=(--asset "$file")
           done
 
+          # The Docker Hub mirror is recorded only when the build actually
+          # mirrored; the record must not promise a registry that was skipped.
+          mirror_args=()
+          if [[ -n "${DOCKERHUB_REFERENCE:-}" ]]; then
+            mirror_args=(--mirror "${DOCKERHUB_REFERENCE}:${VERSION}")
+          fi
+
           sh scripts/release-manifest.sh \
             --version "$VERSION" \
             --image "${REFERENCE}:${VERSION}" \
             --digest "$DIGEST" \
+            "${mirror_args[@]}" \
             "${args[@]}" \
             --dir out
 
@@ -292,6 +310,22 @@ jobs:
           \`\`\`bash
           docker pull ${REFERENCE}@${DIGEST}
           \`\`\`
+          EOF
+
+          # A mirror line only when the build actually published there; the
+          # release must not claim a registry that was skipped.
+          if [[ -n "${DOCKERHUB_REFERENCE:-}" ]]; then
+            cat >>notes.md <<EOF
+
+          The same manifest is mirrored on Docker Hub, same digest \`${DIGEST}\`:
+
+          \`\`\`bash
+          docker pull ${DOCKERHUB_REFERENCE}:${VERSION}
+          \`\`\`
+          EOF
+          fi
+
+          cat >>notes.md <<EOF
 
           ## What is in the image
 
@@ -415,4 +449,7 @@ jobs:
             awk '{printf "| `%s` | %s |\n", $1, $2}' uploaded.txt
             echo ""
             echo "Image: \`${REFERENCE}@${DIGEST}\`"
+            if [[ -n "${DOCKERHUB_REFERENCE:-}" ]]; then
+              echo "Docker Hub mirror: \`${DOCKERHUB_REFERENCE}@${DIGEST}\`"
+            fi
           } >>"$GITHUB_STEP_SUMMARY"

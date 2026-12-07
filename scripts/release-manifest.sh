@@ -7,11 +7,15 @@
 #
 # Usage:
 #   release-manifest.sh --version X.Y.Z --asset FILE [--asset FILE ...] \
-#       [--image IMAGE_REF] [--digest sha256:...] [--dir DIR]
+#       [--image IMAGE_REF] [--mirror IMAGE_REF ...] [--digest sha256:...] [--dir DIR]
 #
 # The manifest records what was released and which image digest it came from,
 # so the publish step can prove the registry tag it promotes is the bytes that
 # were tested rather than a rebuild that merely carries the same tag.
+#
+# Mirrors are the other registries serving the same digest (currently Docker
+# Hub). They are listed separately from --image so a consumer can tell where
+# the canonical copy lives from where the same bytes were copied to.
 #
 # Writes into DIR (default: the current directory):
 #   SHA256SUMS        sha256 of every asset, in sha256sum -c format
@@ -28,6 +32,8 @@ Usage: release-manifest.sh --version X.Y.Z --asset FILE [options]
   --version X.Y.Z     version being released (required)
   --asset FILE        asset to checksum; repeat for each file (required)
   --image IMAGE_REF   fully qualified image reference for the record
+  --mirror IMAGE_REF  another registry serving the same digest; repeat as
+                      needed (for example the Docker Hub copy)
   --digest DIGEST     sha256:... of the image, as pushed
   --dir DIR           output directory (default: current directory)
   --out-name NAME     base name for the manifest without extension
@@ -41,6 +47,7 @@ out_name=
 image=
 digest=
 asset_list=
+mirror_list=
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -59,6 +66,14 @@ while [ "$#" -gt 0 ]; do
         --image)
             [ "$#" -ge 2 ] || die "--image needs a value"
             image=$2
+            shift
+            ;;
+        --mirror)
+            [ "$#" -ge 2 ] || die "--mirror needs a value"
+            # Newline-separated for the same reason as --asset: one reference
+            # may legitimately contain characters that word splitting eats.
+            mirror_list="$mirror_list$2
+"
             shift
             ;;
         --digest)
@@ -147,6 +162,13 @@ json_escape() {
 
 commit=$(git -C "$(repo_root)" rev-parse HEAD 2>/dev/null) || commit=unknown
 
+mirrors_json=$(
+    printf '%s' "$mirror_list" | while IFS= read -r mirror; do
+        [ -n "$mirror" ] || continue
+        printf '"%s"\n' "$(json_escape "$mirror")"
+    done | paste -sd, -
+)
+
 cat >"$dir/$out_name.json" <<EOF
 {
   "schema": 1,
@@ -156,6 +178,7 @@ cat >"$dir/$out_name.json" <<EOF
   "commit": "$(json_escape "$commit")",
   "image": "$(json_escape "$image")",
   "digest": "$(json_escape "$digest")",
+  "mirrors": [$mirrors_json],
   "assets": [$assets_json]
 }
 EOF

@@ -9,7 +9,8 @@ zhentoOS's Docker image
   Software Source, as a default apt source.
 - `edit-os-release/`, `edit-etc-issue/` — replace the OS branding files.
 - `scripts/` — the release tooling: the repository gate, version resolution,
-  the image smoke test and the release manifest writer.
+  the image smoke test, the release manifest writer and the Docker Hub
+  destination (`docker-hub.sh`).
 - `tests/` — unit tests for those scripts (`sh tests/run.sh`).
 - `.github/workflows/` — CI, CIBuild and the release mirror.
 
@@ -182,8 +183,8 @@ enforces the same rule regardless — the hook is a convenience, not the check.
 | Workflow | Trigger | Does |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | pull request, push to `main` | gate + DCO + build + smoke test, **nothing pushed** |
-| [`cibuild.yml`](.github/workflows/cibuild.yml) | `v*` tag, manual | build, push to GHCR, publish a **draft** release |
-| [`release-mirror.yml`](.github/workflows/release-mirror.yml) | release `published` | retag the released digest as `latest`, `X`, `X.Y` |
+| [`cibuild.yml`](.github/workflows/cibuild.yml) | `v*` tag, manual | build, push to GHCR **and Docker Hub**, publish a **draft** release |
+| [`release-mirror.yml`](.github/workflows/release-mirror.yml) | release `published` | retag the released digest as `latest`, `X`, `X.Y` on both registries |
 
 A push to `main` verifies and nothing more: it builds the image and runs the
 smoke test, but pushes no image and creates no release. Publishing is a
@@ -201,10 +202,77 @@ points at bytes that passed the smoke test. Pre-releases only get their exact
 version tag. The workflow fails if the digest recorded in the release disagrees
 with the registry, which is how a moved tag is caught.
 
+### Docker Hub
+
+The same image is published to Docker Hub as
+`docker.io/oliverzhen/zhento`, in one build rather than a second one:
+
+| Registry | Reference |
+|---|---|
+| GHCR (canonical) | `ghcr.io/zitzhen/zhento-docker` |
+| Docker Hub (mirror) | `docker.io/oliverzhen/zhento` |
+
+Both repositories receive `sha-<commit>` and `<version>` from the **same**
+`build-push-action` push, and `release-mirror` appends `latest`, `X` and `X.Y`
+to both in a single `imagetools create` call. A single build and a single copy
+are what makes the digests identical; verifying that is part of the pipeline,
+not an assumption:
+
+- the build job reads all four tags back and fails unless each one resolves to
+  the digest `scripts/image-smoke-test.sh` verified;
+- `release-mirror` reads every tag in both registries back the same way.
+
+Because the two registries serve one manifest, `docker pull` of either
+reference yields the same image, and the digest recorded in the release
+(`.digest`, and `digest` in the JSON record) applies to both. Docker Hub is
+listed separately as a `mirrors` entry in the release record; it is never
+written as the canonical `image`.
+
+Both destinations are defined in `scripts/docker-hub.sh`. That is deliberate: the
+namespace, the repository and the account the token belongs to are one fact, and
+a hard-coded copy in a workflow is how a release ends up pushed under the wrong
+name. The account is `oliverzhen`; changing it means a new token, so the script
+is the only place to edit.
+
+Docker Hub is optional for the pipeline's own sake. The token is the
+`DOCKER_KEY` secret; without it:
+
+- the build still publishes to GHCR, and says in the log and the run summary
+  that Docker Hub was skipped;
+- `release-mirror` still promotes GHCR, and warns in the summary that Docker Hub
+  was **not** updated;
+- the release record simply carries no mirror.
+
+A fork therefore runs the whole pipeline without the secret. A repository that
+is meant to publish must have it set, or the release will be half a mirror.
+
 ### Required secrets and settings
 
 Nothing needs to be configured for the workflows themselves: they use the
-automatic `GITHUB_TOKEN`.
+automatic `GITHUB_TOKEN`. Docker Hub is the one exception:
+
+| Secret | Used by | Contents |
+|---|---|---|
+| `DOCKER_KEY` | `cibuild.yml` (via `build-image.yml`), `release-mirror.yml` | Docker Hub personal access token for the `oliverzhen` account, scope **Read & Write** |
+
+Create it under Docker Hub → *Account settings → Personal access tokens*, then
+store it with:
+
+```bash
+gh secret set DOCKER_KEY --repo zitzhen/zhento-docker
+```
+
+The token needs `Read & Write` because the pipeline pushes manifests and copies
+between tags inside the repository; a read-only token fails at the login's first
+push. An account password is deliberately not used: a token can be revoked
+without touching the account, and it is scoped to what it can do.
+
+The `zhento` repository on Docker Hub must allow the token to write to it. A new
+repository is created by the first push when the account has that enabled;
+otherwise create it once (private or public, either works) before tagging a
+release.
+
+### Branch protection
 
 `main` is protected by a repository ruleset (`main protection`), not by classic
 branch protection, so it is managed under *Settings → Rules → Rulesets*:

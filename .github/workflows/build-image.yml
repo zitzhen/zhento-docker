@@ -1,19 +1,27 @@
 name: Build image
 
 # Reusable image build: build the image, prove it is the image this repository
-# describes, and optionally publish it to GHCR. Called by ci.yml (validate only)
-# and cibuild.yml (which then turns the pushed image into release assets).
+# describes, and optionally publish it to GHCR and Docker Hub. Called by ci.yml
+# (validate only) and cibuild.yml (which then turns the pushed image into
+# release assets).
 #
 # The design point worth keeping: the image is built once and identified by its
 # digest from then on. Promotion into a release is a retag of that digest, never
 # a rebuild, so the bytes in the release are exactly the bytes that passed
 # scripts/image-smoke-test.sh.
+#
+# Publishing goes to two registries in one build. A single buildx push names
+# both destinations, so the manifest bytes -- and therefore the digest -- are
+# identical instead of being two builds that merely claim to be the same image.
+# The Docker Hub side is optional: when DOCKER_KEY is absent (a pull request
+# from a fork, or a local validate build) the image is published to GHCR only,
+# and the run says so.
 
 on:
   workflow_call:
     inputs:
       push:
-        description: Push the built image to GHCR
+        description: Push the built image to GHCR and Docker Hub
         required: false
         type: boolean
         default: false
@@ -22,6 +30,13 @@ on:
         required: false
         type: string
         default: ""
+    secrets:
+      # Docker Hub access token for scripts/docker-hub.sh --username. Kept
+      # optional so a caller that does not publish (ci.yml) does not have to
+      # pass it, and a fork can still run the build.
+      DOCKER_KEY:
+        description: Docker Hub personal access token (Read & Write)
+        required: false
     outputs:
       digest:
         description: sha256 digest of the built image
@@ -32,6 +47,11 @@ on:
       reference:
         description: Fully qualified image reference without a tag
         value: ${{ jobs.build.outputs.reference }}
+      dockerhub_reference:
+        description: >-
+          Docker Hub reference without a tag, or empty when this run did not
+          mirror to Docker Hub
+        value: ${{ jobs.build.outputs.dockerhub_reference }}
 
 # No `permissions` key on purpose, at either level.
 #
@@ -46,6 +66,8 @@ on:
 #   cibuild.yml grants packages: write           (pushes to GHCR)
 #
 # Omitting the key makes the job inherit exactly what the caller granted.
+# Docker Hub needs no such grant: it is authenticated by the DOCKER_KEY secret,
+# not by the workflow token.
 
 jobs:
   build:
@@ -57,6 +79,10 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
       version: ${{ steps.meta.outputs.version }}
       reference: ${{ steps.meta.outputs.reference }}
+      # Empty when the image was not mirrored to Docker Hub (no DOCKER_KEY, or
+      # not a publishing run), so a consumer can tell "not published there"
+      # from "published and verified to be the same bytes".
+      dockerhub_reference: ${{ steps.meta.outputs.dockerhub_reference }}
 
     steps:
       - name: Checkout
@@ -66,6 +92,8 @@ jobs:
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          PUSH: ${{ inputs.push }}
+          DOCKER_KEY: ${{ secrets.DOCKER_KEY }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -86,15 +114,61 @@ jobs:
           # GHCR paths must be lower-case and the owner is not guaranteed to be.
           reference="ghcr.io/${GITHUB_REPOSITORY,,}"
 
+          # The Docker Hub destination lives in scripts/docker-hub.sh so the
+          # namespace cannot be spelled one way here and another way in
+          # release-mirror.yml. Passing the secret to git is not wanted, so the
+          # script is asked for a plain string.
+          dockerhub_reference="$(sh scripts/docker-hub.sh)"
+          dockerhub_username="$(sh scripts/docker-hub.sh --username)"
+
+          # Mirroring to Docker Hub needs a credential; without one the build is
+          # GHCR-only. A publishing run that was *given* the secret must not
+          # silently skip Docker Hub, though: that would look like a release
+          # that exists in one registry and not the other.
+          dockerhub=false
+          if [[ -n "${DOCKER_KEY:-}" ]]; then
+            if [[ "$PUSH" == "true" ]]; then
+              dockerhub=true
+            else
+              echo "::notice title=Docker Hub skipped::not a publishing run, so nothing is mirrored to ${dockerhub_reference}"
+            fi
+          elif [[ "$PUSH" == "true" && "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+            echo "::warning title=Docker Hub skipped::the DOCKER_KEY secret is not set for this run, so ${dockerhub_reference} is left untouched"
+          fi
+
+          # The tag list is built here rather than in the action's `tags:`
+          # block, where an empty output would be interpolated into `:sha-...`
+          # and fail the build instead of publishing to GHCR only. Lines are
+          # joined with $'\n' because a literal newline inside the quoted string
+          # would carry this block's indentation into the tag.
+          tags="${reference}:sha-${GITHUB_SHA}"$'\n'"${reference}:${version}"
+
+          if [[ "$dockerhub" == "true" ]]; then
+            tags="${tags}"$'\n'"${dockerhub_reference}:sha-${GITHUB_SHA}"$'\n'"${dockerhub_reference}:${version}"
+          fi
+
           {
             echo "version=$version"
             echo "reference=$reference"
+            echo "dockerhub=$dockerhub"
+            echo "dockerhub_username=$dockerhub_username"
+            if [[ "$dockerhub" == "true" ]]; then
+              echo "dockerhub_reference=$dockerhub_reference"
+            else
+              echo "dockerhub_reference="
+            fi
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
           } >>"$GITHUB_OUTPUT"
 
           {
             echo "### zhenTo docker image ${version}"
             echo ""
             echo "- image: \`${reference}\`"
+            if [[ "$dockerhub" == "true" ]]; then
+              echo "- Docker Hub: \`${dockerhub_reference}\`"
+            fi
             echo "- commit: \`${GITHUB_SHA}\`"
           } >>"$GITHUB_STEP_SUMMARY"
 
@@ -111,6 +185,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to Docker Hub
+        # The username comes from scripts/docker-hub.sh, so the account this
+        # token belongs to is stated in exactly one place.
+        if: steps.meta.outputs.dockerhub == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ steps.meta.outputs.dockerhub_username }}
+          password: ${{ secrets.DOCKER_KEY }}
+
       - name: Build image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -125,9 +209,12 @@ jobs:
           load: ${{ !inputs.push }}
           # The sha tag always exists, which is what makes the digest/verify
           # hand-off below deterministic.
-          tags: |
-            ${{ steps.meta.outputs.reference }}:sha-${{ github.sha }}
-            ${{ steps.meta.outputs.reference }}:${{ steps.meta.outputs.version }}
+          #
+          # Both registries are named in this one push (see the tag list built
+          # in the meta step). Buildx then pushes the same manifest bytes to
+          # each, so the digest is identical by construction rather than by a
+          # copy that could drift.
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.title=zhenTo (docker)
             org.opencontainers.image.description=zhenToOS image: branded Ubuntu with ZGS and preinstalled applications
@@ -176,6 +263,7 @@ jobs:
         env:
           PUSHED: ${{ inputs.push }}
           REFERENCE: ${{ steps.meta.outputs.reference }}
+          DOCKERHUB_REFERENCE: ${{ steps.meta.outputs.dockerhub_reference }}
           VERSION: ${{ steps.meta.outputs.version }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -210,7 +298,49 @@ jobs:
             echo "| Item | Value |"
             echo "|---|---|"
             echo "| Image | \`${REFERENCE}\` |"
+            if [[ -n "$DOCKERHUB_REFERENCE" ]]; then
+              echo "| Docker Hub | \`${DOCKERHUB_REFERENCE}\` |"
+            else
+              echo "| Docker Hub | not published by this run |"
+            fi
             echo "| Version | \`${VERSION}\` |"
             echo "| Digest | \`${DIGEST}\` |"
             echo "| Pushed | ${PUSHED} |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Prove Docker Hub serves the same bytes
+        if: steps.meta.outputs.dockerhub == 'true'
+        shell: bash
+        env:
+          REFERENCE: ${{ steps.meta.outputs.reference }}
+          DOCKERHUB_REFERENCE: ${{ steps.meta.outputs.dockerhub_reference }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+
+          # Two tags on two registries, one recorded digest. build-image is
+          # allowed to publish only if all four agree, which is the whole claim
+          # a mirror makes: same image, not a second build with the same name.
+          status=0
+          for ref in \
+            "${REFERENCE}:${VERSION}" \
+            "${REFERENCE}:sha-${GITHUB_SHA}" \
+            "${DOCKERHUB_REFERENCE}:${VERSION}" \
+            "${DOCKERHUB_REFERENCE}:sha-${GITHUB_SHA}"; do
+            if actual="$(sh scripts/docker-hub.sh --digest "$ref")" &&
+              [[ "$actual" == "$DIGEST" ]]; then
+              echo "ok ${ref} -> ${actual}"
+            else
+              echo "::error title=Digest mismatch::${ref} is ${actual:-<unreadable>}, expected ${DIGEST}"
+              status=1
+            fi
+          done
+
+          [[ "$status" -eq 0 ]] || exit 1
+
+          {
+            echo "### Docker Hub"
+            echo ""
+            echo "\`${DOCKERHUB_REFERENCE}\` serves manifest \`${DIGEST}\`, the digest the smoke test verified."
           } >>"$GITHUB_STEP_SUMMARY"

@@ -12,6 +12,11 @@ name: Release mirror
 # `buildx imagetools create`, which re-points the existing manifest and keeps
 # its attestations. The mirror therefore cannot drift from the bytes that passed
 # the smoke test.
+#
+# The same promotion is applied to Docker Hub as well as GHCR. Docker Hub is
+# authenticated with the DOCKER_KEY secret, which a `release` event can read.
+# When that secret is missing the run reports it loudly and mirrors GHCR only,
+# because a release with no Docker Hub tags must not look like a complete one.
 
 on:
   release:
@@ -91,6 +96,10 @@ jobs:
           version="$(sh scripts/version.sh)"
           reference="ghcr.io/${GITHUB_REPOSITORY,,}"
 
+          # The Docker Hub destination is deliberately not resolved here: this
+          # job runs against the released tree, and scripts/docker-hub.sh did
+          # not exist when older releases were tagged. The mirror job reads it
+          # from its own checkout, which is this workflow's revision.
           {
             echo "tag=$tag"
             echo "version=$version"
@@ -104,6 +113,7 @@ jobs:
             echo ""
             echo "- version: \`${version}\`"
             echo "- pre-release: ${prerelease}"
+            echo "- image: \`${reference}\`"
           } >>"$GITHUB_STEP_SUMMARY"
 
   verify:
@@ -218,8 +228,56 @@ jobs:
       packages: write
 
     steps:
+      - name: Checkout the tooling
+        # The default branch, not the release: a `release` event checks out the
+        # tagged tree by default, and a release tagged before scripts/docker-hub.sh
+        # existed would then have no way to resolve its mirror. Everything
+        # release-specific (version, tag set) comes from the resolve job, which
+        # still checks out the tagged tree.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Resolve the Docker Hub destination
+        id: hubdest
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # From this job's checkout, so the namespace is whatever this
+          # workflow's revision says it is rather than what a possibly older
+          # release tree recorded.
+          {
+            echo "reference=$(sh scripts/docker-hub.sh)"
+            echo "username=$(sh scripts/docker-hub.sh --username)"
+          } >>"$GITHUB_OUTPUT"
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Check for the Docker Hub token
+        id: hub
+        shell: bash
+        env:
+          DOCKER_KEY: ${{ secrets.DOCKER_KEY }}
+        run: |
+          set -Eeuo pipefail
+
+          # `secrets` cannot be read from a step-level `if:`, so availability is
+          # resolved once into a plain boolean that the later steps can test.
+          # The secret itself stays in this step and the login below; putting it
+          # in the job env would hand it to every action in the job as well.
+          if [[ -n "${DOCKER_KEY:-}" ]]; then
+            echo "enabled=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >>"$GITHUB_OUTPUT"
+            echo "::warning title=Docker Hub skipped::DOCKER_KEY is not set for this run, so only GHCR receives the release tags"
+            {
+              echo ""
+              echo "> [!WARNING]"
+              echo "> \`DOCKER_KEY\` is missing: Docker Hub was **not** updated for this release."
+            } >>"$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -227,6 +285,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.hub.outputs.enabled == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ steps.hubdest.outputs.username }}
+          password: ${{ secrets.DOCKER_KEY }}
 
       - name: Compose the tag set
         id: tags
@@ -268,6 +334,8 @@ jobs:
       - name: Copy the digest to the release tags
         env:
           REFERENCE: ${{ needs.resolve.outputs.reference }}
+          DOCKERHUB_REFERENCE: ${{ steps.hubdest.outputs.reference }}
+          DOCKERHUB: ${{ steps.hub.outputs.enabled }}
           DIGEST: ${{ needs.verify.outputs.digest }}
           TAGS: ${{ steps.tags.outputs.tags }}
         shell: bash
@@ -277,10 +345,17 @@ jobs:
           # `imagetools create` rewrites only the manifest in the registry: no
           # layer is re-uploaded and the attestations attached by the build carry
           # over, which is what keeps the mirror identical to the release.
+          #
+          # Every tag is named in one invocation so both registries receive the
+          # same manifest: a per-registry loop would read the source twice and
+          # could push two different manifests if the source moved in between.
           args=()
           while IFS= read -r tag; do
             [[ -n "$tag" ]] || continue
             args+=(--tag "${REFERENCE}:${tag}")
+            if [[ "$DOCKERHUB" == "true" ]]; then
+              args+=(--tag "${DOCKERHUB_REFERENCE}:${tag}")
+            fi
           done <<<"$TAGS"
 
           docker buildx imagetools create "${args[@]}" "${REFERENCE}@${DIGEST}"
@@ -288,6 +363,8 @@ jobs:
       - name: Verify every tag points at the released digest
         env:
           REFERENCE: ${{ needs.resolve.outputs.reference }}
+          DOCKERHUB_REFERENCE: ${{ steps.hubdest.outputs.reference }}
+          DOCKERHUB: ${{ steps.hub.outputs.enabled }}
           DIGEST: ${{ needs.verify.outputs.digest }}
           TAGS: ${{ steps.tags.outputs.tags }}
         shell: bash
@@ -295,33 +372,43 @@ jobs:
           set -Eeuo pipefail
 
           # Reading each tag back is the point of this workflow: the registry,
-          # not this script, decides what a tag means.
+          # not this script, decides what a tag means. Both registries are read
+          # for the same reason -- "the copy command exited 0" is not evidence
+          # that Docker Hub serves the released bytes.
           status=0
           rows=""
 
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
+          check() {
+            local registry="$1" tag="$2" actual
 
-            actual="$(docker buildx imagetools inspect "${REFERENCE}:${tag}" \
-              --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty')"
+            actual="$(sh scripts/docker-hub.sh --digest "${registry}:${tag}")" ||
+              actual=
 
             if [[ "$actual" == "$DIGEST" ]]; then
-              echo "ok ${tag} -> ${actual}"
-              rows+="| \`${tag}\` | \`${actual}\` |"$'\n'
+              echo "ok ${registry}:${tag} -> ${actual}"
+              rows+="| \`${registry}\` | \`${tag}\` | \`${actual}\` |"$'\n'
             else
-              echo "::error::${tag} points at '${actual}', expected ${DIGEST}"
-              rows+="| \`${tag}\` | ❌ \`${actual:-<none>}\` |"$'\n'
+              echo "::error::${registry}:${tag} points at '${actual:-<none>}', expected ${DIGEST}"
+              rows+="| \`${registry}\` | \`${tag}\` | ❌ \`${actual:-<none>}\` |"$'\n'
               status=1
+            fi
+          }
+
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            check "$REFERENCE" "$tag"
+            if [[ "$DOCKERHUB" == "true" ]]; then
+              check "$DOCKERHUB_REFERENCE" "$tag"
             fi
           done <<<"$TAGS"
 
           [[ "$status" -eq 0 ]] || exit 1
 
           {
-            echo "### Mirrored to GHCR"
+            echo "### Mirrored"
             echo ""
-            echo "| Tag | Digest |"
-            echo "|---|---|"
+            echo "| Image | Tag | Digest |"
+            echo "|---|---|---|"
             printf '%s' "$rows"
             echo ""
             echo "Source: \`${REFERENCE}@${DIGEST}\`"
